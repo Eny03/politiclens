@@ -47,6 +47,49 @@ class PollMeasurement(Base):
 
     party_rel = relationship("PoliticalParty", back_populates="poll_history")
 
+
+class PollInstitute(Base):
+    __tablename__ = "poll_institutes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    code = Column(String(50), unique=True, index=True, nullable=False)
+    name = Column(String(120), unique=True, nullable=False)
+    commissioner = Column(String(150), nullable=True)  # e.g. "Tg La7", "Corriere della Sera", "Mediaset"
+    methodology = Column(String(80), default="CATI/CAWI")
+    reliability_weight = Column(Float, default=1.0)    # 0.75 - 1.25 historical accuracy weight
+    reliability_grade = Column(String(10), default="A")
+    default_sample_size = Column(Integer, default=1000)
+    official_website = Column(String(255), nullable=True)
+    is_agcom_registered = Column(Integer, default=1)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class PollObservation(Base):
+    __tablename__ = "poll_observations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    institute_code = Column(String(50), index=True, nullable=False)
+    institute_name = Column(String(120), nullable=False)
+    commissioner = Column(String(150), nullable=True)
+    party_code = Column(String(50), index=True, nullable=False)
+    party_name = Column(String(100), nullable=True)
+    percentage = Column(Float, nullable=False)
+    sample_size = Column(Integer, default=1000)
+    margin_of_error = Column(Float, default=3.1)
+    methodology = Column(String(80), default="CATI/CAWI")
+    poll_date = Column(DateTime, default=utcnow, index=True)
+    source_url = Column(String(1000), nullable=True, default="")
+    source_title = Column(String(500), nullable=True)
+    is_verified_live = Column(Integer, default=0)
+    observation_hash = Column(String(64), unique=True, index=True, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+
+    __table_args__ = (
+        Index("ix_poll_obs_party_date", "party_code", "poll_date"),
+        Index("ix_poll_obs_inst_date", "institute_code", "poll_date"),
+    )
+
+
 class PoliticalProposal(Base):
     __tablename__ = "political_proposals"
 
@@ -55,24 +98,30 @@ class PoliticalProposal(Base):
     partito = Column(String(100), index=True, nullable=False) # Normalized party name
     macro_argomento = Column(String(100), index=True, nullable=False) # "Economia", "Energia", "Ambiente", "Diritti Civili", "Esteri", "Lavoro", "Sanità", "Istruzione", etc.
     dichiarazione_sintesi = Column(Text, nullable=False)
+    programmatic_statement = Column(Text, nullable=True) # Extended formal programmatic manifesto reformulation (JSON or text)
     tipo_azione = Column(String(100), nullable=False) # "Proposta di legge", "Dichiarazione programmatica", "Opposizione", "Emendamento"
     
-    # Impatto Economico
+    # Verifica 1: Impatto Economico, Coperture & Mondo Reale
     costo_stimato = Column(String(100), default="Non quantificato")
     coperture_dichiarate = Column(Text, default="Non specificate")
     fattibilita_finanziaria = Column(Text, nullable=True)
+    economic_feasibility_score = Column(Float, nullable=True) # 0.0 to 100.0
+    economic_feasibility_verdict = Column(String(80), nullable=True)
+    economic_analysis_json = Column(Text, nullable=True) # Full structured Verifica 1 JSON
     
-    # Fact Check
-    fact_check_status = Column(String(50), default="In attesa di copertura", index=True) # "Verificato", "Non verificabile", "Esagerato", "Fake / Infondato", "In attesa di copertura"
+    # Verifica 2: Veridicità delle Idee & Fondatezza Empirico-Teorica
+    fact_check_status = Column(String(50), default="In attesa di copertura", index=True)
     fact_check_motivazione = Column(Text, nullable=True)
     fact_check_fonte = Column(String(500), nullable=True)
     truth_score = Column(Float, default=75.0) # Voto di veridicità a salti del 5% (0.0 to 100.0)
+    veracity_analysis_json = Column(Text, nullable=True) # Full structured Verifica 2 JSON
     
-    # Metadata & Tracking (FIX DB-01: nullable=True with empty string fallback)
+    # Metadata & Tracking
     fonte_url = Column(String(1000), nullable=True, default="")
     fonte_titolo = Column(String(500), nullable=True)
-    fonte_testata = Column(String(200), nullable=True) # e.g. "ANSA", "Il Sole 24 Ore", "Gazzetta Ufficiale", "Atti Parlamentari"
+    fonte_testata = Column(String(200), nullable=True)
     raw_text = Column(Text, nullable=True)
+    evidence_sources_json = Column(Text, nullable=True) # Corroborating web sources JSON array
     content_hash = Column(String(64), unique=True, index=True, nullable=True)
     
     # Semantic Search Embedding (Vector serialized as JSON string or pgvector)
@@ -84,7 +133,6 @@ class PoliticalProposal(Base):
     party_rel = relationship("PoliticalParty", back_populates="proposals")
 
     __table_args__ = (
-        # FIX DB-04: composite index for fast party+topic querying and RAG retrieval
         Index("ix_proposals_partito_macro_argomento", "partito", "macro_argomento"),
     )
 

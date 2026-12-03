@@ -84,31 +84,34 @@ def normalize_party_name(raw_party: Optional[str]) -> Optional[str]:
     return rp
 
 
-EXTRACTION_SYSTEM_PROMPT = """Sei l'assistente AI analista politico e istituzionale neutrale di PoliticLens.
-Il tuo compito è analizzare il testo di notizie, comunicati stampa o atti parlamentari ed estrarre ESCLUSIVAMENTE REALI PROPOSTE POLITICHE e RIFORME PROGRAMMATICHE dei partiti in formato JSON rigoroso.
+EXTRACTION_SYSTEM_PROMPT = """Sei l'assistente AI analista politico, economista pubblico e fact-checker istituzionale neutrale di PoliticLens.
+Il tuo compito è analizzare notizie, interviste, dichiarazioni web, comunicati stampa o atti parlamentari ed estrarre ESCLUSIVAMENTE REALI PROPOSTE POLITICHE e RIFORME PROGRAMMATICHE dei partiti, rielaborandole come vere e proprie **Dichiarazioni Programmatiche** in formato JSON rigoroso.
 
 LINEE GUIDA INDEROGABILI:
-1. TRASFORMAZIONE IN PROPOSTA POLITICA: Non riportare mai un titolo giornalistico passivamente. Enuncia in 'dichiarazione_sintesi' la specifica proposta di legge, misura o presa di posizione di policy pubblica del partito.
+1. RIELABORAZIONE COME DICHIARAZIONE PROGRAMMATICA: Non copiare mai passivamente un titolo giornalistico o una polemica. Trasforma le affermazioni/notizie in una Dichiarazione Programmatica chiara, formale, neutrale e verificabile (enunciato sintetico + dichiarazione estesa con obiettivo, strumento attuativo e destinatari).
 2. ATTRIBUZIONE RIGOROSA DEL PARTITO: Attribuisci una proposta ESCLUSIVAMENTE al partito o leader che la propone/sostiene (soggetto dell'azione), MAI al partito avversario citato come bersaglio di critica.
-3. ESCLUSIONE NOTIZIE NON POLITICO-PROGRAMMATICHE: Se l'articolo riguarda gossip, congressi di partito, dimissioni, polemiche personali senza proposte concrete o cronaca nera/giudiziaria, restituisci [].
+3. ESCLUSIONE NOTIZIE NON POLITICO-PROGRAMMATICHE: Se l'articolo riguarda gossip, congressi interni, dimissioni, polemiche personali senza proposte concrete o cronaca nera/giudiziaria, restituisci [].
 4. MACRO-ARGOMENTI AMMESSI (solo uno di questi 11): Fisco, Lavoro, Sanità, Pensioni, Energia, Istruzione, Istituzioni, Immigrazione, Politica Estera, Diritti Civili, Infrastrutture.
-5. Neutralità politica assoluta e rispetto dei fatti oggettivi.
+5. DOPPIA VERIFICA SEPARATA:
+   - Verifica 1 (Economica): quantifica costo, da dove arrivano i soldi (Art. 81 Cost./UPB), impatto sul mondo reale (conti pubblici, famiglie, imprese, società) e se è realisticamente fattibile.
+   - Verifica 2 (Veridicità): valuta quanto le premesse/teorie della proposta poggiano su evidenze reali (ISTAT, Eurostat, INPS, IPCC, Costituzione).
 
 Rispondi ESCLUSIVAMENTE con un array JSON valido (oppure [] se non contiene proposte politiche):
 [
   {
     "partito": "Nome Ufficiale del Partito",
     "macro_argomento": "Fisco | Lavoro | Sanità | Pensioni | Energia | Istruzione | Istituzioni | Immigrazione | Politica Estera | Diritti Civili | Infrastrutture",
-    "dichiarazione_sintesi": "Proposta politica chiara e specifica",
+    "dichiarazione_sintesi": "Enunciato programmatico chiaro, formale e specifico (45-160 caratteri)",
+    "dichiarazione_programmatica_estesa": "Rielaborazione formale in 2-3 frasi come manifesto di partito (obiettivo, strumento, destinatari, orizzonte)",
     "tipo_azione": "Proposta di legge | Dichiarazione programmatica | Opposizione | Emendamento",
     "impatto_economico": {
       "costo_stimato": "Cifra in € o 'Non quantificato'",
       "coperture_dichiarate": "Da dove il partito intende reperire i fondi",
-      "fattibilita_finanziaria": "Analisi oggettiva basata su vincoli di bilancio / PIL"
+      "fattibilita_finanziaria": "Analisi oggettiva di sostenibilità di bilancio, coperture ex art. 81 e impatto reale su economia/famiglie/imprese"
     },
     "fact_check": {
       "status": "Verificato | Parzialmente verificato | Posizione programmatica | In attesa di copertura | Esagerato | Inattuabile | Fake / Infondato",
-      "motivazione_oggettiva": "Motivazione basata su dati ISTAT, Eurostat, Corte dei Conti, UPB",
+      "motivazione_oggettiva": "Valutazione delle ipotesi/teorie sottostanti su dati ISTAT, Eurostat, Corte dei Conti, UPB, IPCC",
       "fonte_verifica": "URL o riferimento istituzionale"
     },
     "fonte_url": "URL dell'articolo/documento",
@@ -443,9 +446,21 @@ def _finalize_proposal_schema(
     raw_cov: Optional[str],
     url: str,
     ts: str,
-    raw_text: str = ""
+    raw_text: str = "",
+    llm_feasibility: Optional[str] = None,
+    llm_fact_check: Optional[Dict[str, Any]] = None,
+    llm_programmatic_ext: Optional[str] = None,
+    source_title: Optional[str] = None,
+    source_name: Optional[str] = None,
 ) -> Optional[ProposalExtractionSchema]:
-    """Runs unified validation, canonicalization, fiscal calculation, and fact-checking."""
+    """
+    Runs unified validation, canonicalization, Programmatic Manifesto Reformulation,
+    and Dual Verification (Economic Coverage & World Impact + Epistemic Veracity),
+    preserving high-quality LLM reasoning while enforcing hard institutional guardrails.
+    """
+    from app.ai.programmatic_reformulator import build_programmatic_declaration_deterministic
+    from app.ai.verification_engine import run_dual_verification_deterministic
+
     canon_party = normalize_party_name(party_name)
     if not canon_party:
         return None
@@ -458,41 +473,83 @@ def _finalize_proposal_schema(
     if not clean_title:
         return None
 
-    fiscal_res = calculate_fiscal_impact_and_coverage(
+    # 1. Programmatic manifesto declaration reformulation
+    prog_decl = build_programmatic_declaration_deterministic(
+        partito=canon_party,
+        macro_argomento=canon_topic,
+        sintesi=clean_title,
+        tipo_azione=action_type or "Dichiarazione programmatica",
+        raw_text=raw_text,
+        fonte_testata=source_name,
+        fonte_titolo=source_title,
+    )
+    if llm_programmatic_ext and len(llm_programmatic_ext.strip()) >= 50:
+        prog_decl["dichiarazione_programmatica"] = llm_programmatic_ext.strip()
+
+    # 2. Dual Verification (Economic Feasibility + World Impact & Epistemic Veracity)
+    dual = run_dual_verification_deterministic(
         partito=canon_party,
         macro_argomento=canon_topic,
         sintesi=clean_title,
         costo_stimato=raw_cost,
-        coperture_dichiarate=raw_cov
-    )
-
-    feas, fc_status, fc_mot, fc_src, _truth_score = analyze_feasibility_and_factcheck(
-        partito=canon_party,
-        macro_argomento=canon_topic,
-        sintesi=clean_title,
-        costo_stimato=fiscal_res["costo_stimato"],
-        coperture=fiscal_res["coperture_dichiarate"],
+        coperture_dichiarate=raw_cov,
         raw_text=raw_text,
-        tipo_azione=action_type
+        tipo_azione=action_type or "Dichiarazione programmatica",
     )
+    econ = dual["economic_analysis"]
+    ver = dual["veracity_analysis"]
+
+    # Preserve nuanced LLM reasoning when baseline is not a hard scientific/legal guardrail
+    hard_guardrail = ver["status"] in ("Fake / Infondato", "Inattuabile")
+    final_feas = econ["sintesi_fattibilita"]
+    if llm_feasibility and len(llm_feasibility.strip()) >= 35 and not hard_guardrail:
+        final_feas = f"{llm_feasibility.strip()} (Copertura stimata: {econ['copertura_percentuale']:.0f}% — {econ['verdetto_fattibilita']})"
+        econ["sintesi_fattibilita"] = final_feas
+
+    fc_status = ver["status"]
+    fc_mot = ver["sintesi_veridicita"]
+    fc_src = ver["fonti_verifica"][0] if ver.get("fonti_verifica") else "https://www.parlamento.it/leg19"
+
+    if isinstance(llm_fact_check, dict) and not hard_guardrail:
+        llm_mot = str(llm_fact_check.get("motivazione_oggettiva") or "").strip()
+        if len(llm_mot) >= 35:
+            fc_mot = llm_mot
+            ver["sintesi_veridicita"] = llm_mot
+        llm_src = str(llm_fact_check.get("fonte_verifica") or "").strip()
+        if llm_src.startswith("http"):
+            fc_src = llm_src
+        valid_statuses = {
+            "Verificato", "Parzialmente verificato", "Posizione programmatica",
+            "In attesa di copertura", "Esagerato", "Inattuabile", "Fake / Infondato"
+        }
+        llm_st = str(llm_fact_check.get("status") or "").strip()
+        if llm_st in valid_statuses and fc_status == "Posizione programmatica":
+            fc_status = llm_st
+            ver["status"] = llm_st
 
     return ProposalExtractionSchema(
         partito=canon_party,
         macro_argomento=canon_topic,
         dichiarazione_sintesi=clean_title,
+        programmatic_statement=prog_decl,
         tipo_azione=action_type or "Dichiarazione programmatica",
         impatto_economico=ImpattoEconomicoSchema(
-            costo_stimato=fiscal_res["costo_stimato"],
-            coperture_dichiarate=fiscal_res["coperture_dichiarate"],
-            fattibilita_finanziaria=fiscal_res["fattibilita_finanziaria"] or feas
+            costo_stimato=econ["costo_stimato"],
+            coperture_dichiarate=econ["coperture_dichiarate"],
+            fattibilita_finanziaria=final_feas,
         ),
         fact_check=FactCheckSchema(
             status=fc_status,
             motivazione_oggettiva=fc_mot,
-            fonte_verifica=fc_src
+            fonte_verifica=fc_src,
         ),
+        truth_score=ver["truth_score"],
+        economic_feasibility_score=econ["fattibilita_economica_score"],
+        economic_feasibility_verdict=econ["verdetto_fattibilita"],
+        economic_analysis=econ,
+        veracity_analysis=ver,
         fonte_url=url,
-        timestamp=ts
+        timestamp=ts,
     )
 
 
@@ -626,23 +683,16 @@ Testo:
 {text[:3500]}
 """
         try:
-            raw_output, used_p = await llm_provider.generate_chat(
+            parsed, used_p = await llm_provider.generate_structured_json(
                 messages=[{"role": "user", "content": user_prompt}],
                 system_prompt=EXTRACTION_SYSTEM_PROMPT,
+                expect_list=True,
                 temperature=0.1,
-                format_json=True
             )
 
-            if used_p != "deterministic" and raw_output:
-                clean_json_str = re.sub(r"^```json\s*", "", raw_output.strip())
-                clean_json_str = re.sub(r"\s*```$", "", clean_json_str)
-                match_json = re.search(r"(\[.*\]|\{.*\})", clean_json_str, re.DOTALL)
-                if match_json:
-                    clean_json_str = match_json.group(1)
-
-                parsed = json.loads(clean_json_str)
-                if isinstance(parsed, dict) and "proposals" in parsed and isinstance(parsed["proposals"], list):
-                    items = parsed["proposals"]
+            if used_p != "deterministic" and parsed is not None:
+                if isinstance(parsed, dict):
+                    items = parsed.get("proposals") or parsed.get("items") or parsed.get("data") or [parsed]
                 else:
                     items = parsed if isinstance(parsed, list) else [parsed]
 
@@ -651,6 +701,7 @@ Testo:
                     if not isinstance(it, dict) or not it.get("partito") or not it.get("dichiarazione_sintesi"):
                         continue
                     imp = it.get("impatto_economico") or {}
+                    fc = it.get("fact_check") or {}
                     finalized = _finalize_proposal_schema(
                         party_name=it["partito"],
                         topic=it.get("macro_argomento"),
@@ -660,7 +711,11 @@ Testo:
                         raw_cov=imp.get("coperture_dichiarate"),
                         url=it.get("fonte_url") or url,
                         ts=it.get("timestamp") or ts,
-                        raw_text=text
+                        raw_text=text,
+                        llm_feasibility=imp.get("fattibilita_finanziaria"),
+                        llm_fact_check=fc if isinstance(fc, dict) else None,
+                        llm_programmatic_ext=it.get("dichiarazione_programmatica_estesa"),
+                        source_title=title,
                     )
                     if finalized:
                         proposals.append(finalized)

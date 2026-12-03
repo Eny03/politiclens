@@ -15,11 +15,17 @@ class FactCheckSchema(BaseModel):
 
 class ProposalExtractionSchema(BaseModel):
     partito: str = Field(description="Nome Partito")
-    macro_argomento: str = Field(description="Economia | Energia | Ambiente | Diritti Civili | Esteri | Lavoro | Sanità | Istruzione")
-    dichiarazione_sintesi: str = Field(description="Sintesi neutrale della proposta o presa di posizione")
+    macro_argomento: str = Field(description="Fisco | Lavoro | Sanità | Pensioni | Energia | Istruzione | Istituzioni | Immigrazione | Politica Estera | Diritti Civili | Infrastrutture")
+    dichiarazione_sintesi: str = Field(description="Sintesi neutrale della proposta rielaborata come dichiarazione programmatica")
+    programmatic_statement: Optional[Dict[str, Any]] = None
     tipo_azione: str = Field(description="Proposta di legge | Dichiarazione programmatica | Opposizione | Emendamento")
     impatto_economico: ImpattoEconomicoSchema
     fact_check: FactCheckSchema
+    truth_score: Optional[float] = 75.0
+    economic_feasibility_score: Optional[float] = None
+    economic_feasibility_verdict: Optional[str] = None
+    economic_analysis: Optional[Dict[str, Any]] = None
+    veracity_analysis: Optional[Dict[str, Any]] = None
     fonte_url: Optional[str] = ""
     timestamp: str = Field(description="ISO 8601 timestamp")
 
@@ -52,24 +58,38 @@ class PoliticalProposalDetail(BaseModel):
     partito: str
     macro_argomento: str
     dichiarazione_sintesi: str
+    programmatic_statement: Optional[Any] = None
     tipo_azione: str
     costo_stimato: Optional[str] = "Non quantificato"
     coperture_dichiarate: Optional[str] = "Non specificate"
     fattibilita_finanziaria: Optional[str] = None
+    economic_feasibility_score: Optional[float] = None
+    economic_feasibility_verdict: Optional[str] = None
+    economic_analysis: Optional[Dict[str, Any]] = None
     fact_check_status: str
     fact_check_motivazione: Optional[str] = None
     fact_check_fonte: Optional[str] = None
     truth_score: Optional[float] = 75.0
+    veracity_analysis: Optional[Dict[str, Any]] = None
     fonte_url: Optional[str] = ""
     fonte_titolo: Optional[str] = None
     fonte_testata: Optional[str] = None
     raw_text: Optional[str] = None
+    evidence_sources: Optional[List[Dict[str, Any]]] = None
     timestamp: datetime
     created_at: datetime
     party_color: Optional[str] = None
 
     class Config:
         from_attributes = True
+
+
+class CustomIdeaAnalysisRequest(BaseModel):
+    idea_text: str = Field(..., min_length=15, description="Testo della proposta, notizia o dichiarazione politica da analizzare")
+    partito: Optional[str] = None
+    macro_argomento: Optional[str] = None
+    costo_stimato: Optional[str] = None
+    coperture_dichiarate: Optional[str] = None
 
 class ComparisonCell(BaseModel):
     partito: str
@@ -116,9 +136,10 @@ class ChatMessage(BaseModel):
 
 class ChatQueryRequest(BaseModel):
     question: str
-    mode: Optional[str] = "comparativo" # "comparativo" | "confronto_diretto" | "fact_check"
+    mode: Optional[str] = "comparativo" # "comparativo" | "confronto_diretto" | "fact_check" | "simulazione_impatto" | "sondaggi_trend"
     filter_party: Optional[str] = None
     filter_macro_argomento: Optional[str] = None
+    enable_web_search: Optional[bool] = False
     history: Optional[List[ChatMessage]] = []
 
 class CitationItem(BaseModel):
@@ -130,12 +151,17 @@ class CitationItem(BaseModel):
     fonte_url: Optional[str] = ""
     timestamp: str
     fact_check_status: str
+    truth_score: Optional[float] = None
+    economic_feasibility_score: Optional[float] = None
+    economic_feasibility_verdict: Optional[str] = None
 
 class ChatQueryResponse(BaseModel):
     answer: str
     neutrality_disclaimer: str
     mode: str
     citations: List[CitationItem]
+    followups: Optional[List[str]] = []
+    provider: Optional[str] = None
 
 # Ingestion & Feeds
 class IngestionRequest(BaseModel):

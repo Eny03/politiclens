@@ -90,9 +90,8 @@ def get_comparison_matrix(db: Session = Depends(get_db)):
                 else:
                     stance = "1 posizione censita" if len(p_list) == 1 else f"{len(p_list)} posizioni censite"
 
-            details = [PoliticalProposalDetail.model_validate(p) for p in p_list]
-            for d in details:
-                d.party_color = party.color
+            from app.api.proposals import serialize_proposal_detail
+            details = [serialize_proposal_detail(p, party.color) for p in p_list]
 
             party_cells[party.name] = ComparisonCell(
                 partito=party.name,

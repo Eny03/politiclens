@@ -39,25 +39,12 @@ import {
   Calculator
 } from "lucide-react";
 import { 
-  ResponsiveContainer, 
-  BarChart, 
-  Bar, 
-  XAxis, 
-  YAxis, 
-  Tooltip, 
-  Legend, 
-  CartesianGrid, 
-  Cell,
-  LabelList 
-} from "recharts";
-import { 
   fetchStatsOverview, 
   fetchProposals, 
   fetchSchedulerStatus, 
   fetchParties,
   fetchDetectedGaps,
   triggerFeedScan,
-  triggerPollUpdate,
   StatsOverview, 
   PoliticalProposal, 
   PoliticalParty,
@@ -68,6 +55,7 @@ import {
 import { ProposalCard } from "@/components/ProposalCard";
 import { StatusBadge } from "@/components/StatusBadge";
 import { TopicBadge } from "@/components/TopicBadge";
+import { NationalPollsObservatory } from "@/components/NationalPollsObservatory";
 
 const MACRO_TOPICS = [
   "Tutti",
@@ -126,8 +114,6 @@ function DashboardContent() {
   const [schedulerStatus, setSchedulerStatus] = useState<any>(null);
   const [scanPhase, setScanPhase] = useState<"idle" | "searching" | "updating" | "done">("idle");
   const [scanFeedback, setScanFeedback] = useState<string | null>(null);
-  const [updatingPolls, setUpdatingPolls] = useState<boolean>(false);
-  const [pollFeedback, setPollFeedback] = useState<string | null>(null);
   const [detectedGaps, setDetectedGaps] = useState<InformationGap[]>([]);
   const [lastPollTime, setLastPollTime] = useState<string>("");
 
@@ -149,10 +135,8 @@ function DashboardContent() {
   const [searchQuery, setSearchQueryState] = useState<string>(initialQ);
   const [visibleCount, setVisibleCount] = useState<number>(12);
 
-  // Polls Tab Filter & Global Coalition Active State
-  const [pollCoalitionFilter, setPollCoalitionFilter] = useState<string>("Tutti");
+  // Global Coalition Active State
   const [activeCoalitionFilter, setActiveCoalitionFilter] = useState<string>("all");
-  const [pollChartType, setPollChartType] = useState<"bar" | "ranking">("bar");
 
   // Statistics Tab State (Veridicità & Coperture - Partito per Partito)
   const [statsSortBy, setStatsSortBy] = useState<"truth" | "finance" | "poll" | "proposals">("truth");
@@ -187,7 +171,6 @@ function DashboardContent() {
     } catch (e) {}
     if (coalitions.length === 0 && activeCoalitionFilter.startsWith("coal_")) {
       setActiveCoalitionFilter("all");
-      setPollCoalitionFilter("Tutti");
     }
   };
 
@@ -202,7 +185,6 @@ function DashboardContent() {
     const next = [...userCoalitions, newCoal];
     saveUserCoalitions(next);
     setActiveCoalitionFilter(newId);
-    setPollCoalitionFilter(newId);
     setNewCoalitionName("");
     setSelectedPartiesForCoalition([]);
     setShowCreateCoalitionModal(false);
@@ -213,7 +195,6 @@ function DashboardContent() {
     saveUserCoalitions(next);
     if (activeCoalitionFilter === coalitionId) {
       setActiveCoalitionFilter("all");
-      setPollCoalitionFilter("Tutti");
     }
   };
 
@@ -373,33 +354,6 @@ function DashboardContent() {
     }
   };
 
-  const handleUpdatePolls = async () => {
-    try {
-      setUpdatingPolls(true);
-      setPollFeedback(null);
-      const res = await triggerPollUpdate();
-      setPollFeedback(res.message);
-      const [statsData, partiesData] = await Promise.all([
-        fetchStatsOverview(),
-        fetchParties()
-      ]);
-      setStats(statsData);
-      setParties(partiesData);
-      const s = partiesData[0]?.poll_sources || "";
-      const pollTimeStr = statsData.last_poll_time || (s.includes("Aggiornato al") ? s.split("Aggiornato al")[1].replace(/[()]/g, "").trim() : (s.includes("Rilevazione") ? s.split("Rilevazione")[1].replace(/[()]/g, "").trim() : new Date().toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" })));
-      setLastPollTime(pollTimeStr);
-      try {
-        localStorage.setItem("politiclens_cached_stats", JSON.stringify(statsData));
-        localStorage.setItem("politiclens_cached_parties", JSON.stringify(partiesData));
-        localStorage.setItem("politiclens_last_poll_time", pollTimeStr);
-      } catch (e) {}
-    } catch (e: any) {
-      setPollFeedback("Errore durante l'aggiornamento dei sondaggi.");
-    } finally {
-      setUpdatingPolls(false);
-    }
-  };
-
   // Complete Party Rankings with Safe Fallback
   const allRankings = useMemo<PartyRankingItem[]>(() => {
     if (stats?.party_rankings && stats.party_rankings.length > 0) {
@@ -547,21 +501,6 @@ function DashboardContent() {
     };
   }, [activeCoalitionFilter, stats, proposals.length, parties.length, userCoalitionStats, allRankings, calculateCoalitionMetrics]);
 
-  // Coalition options for Polls tab including user custom coalitions
-  const pollCoalitionOptions = useMemo(() => {
-    const base = [
-      { id: "Tutti", label: "Tutti" },
-      { id: "Maggioranza", label: "Maggioranza" },
-      { id: "Opposizione", label: "Opposizione" },
-      { id: "Centro", label: "Centro" }
-    ];
-    const userOpts = userCoalitions.map((uc) => ({
-      id: uc.id,
-      label: uc.name
-    }));
-    return [...base, ...userOpts];
-  }, [userCoalitions]);
-
   // Filter proposals
   const filteredProposals = proposals.filter((p) => {
     // If coalition filter is active and selectedParty is "Tutti", restrict to coalition parties
@@ -588,40 +527,6 @@ function DashboardContent() {
       if (!matchText.includes(q)) return false;
     }
     return true;
-  });
-
-  // Filter rankings for polls
-  const filteredRankings = allRankings.filter((item: any) => {
-    if (pollCoalitionFilter === "Tutti" || pollCoalitionFilter === "all") return true;
-    if (pollCoalitionFilter === "Maggioranza") return (item.coalition || "").toLowerCase().includes("centrodestra");
-    if (pollCoalitionFilter === "Opposizione") return (item.coalition || "").toLowerCase().includes("centrosinistra") || (item.coalition || "").toLowerCase().includes("opposizione") || (item.coalition || "").toLowerCase().includes("movimento 5 stelle");
-    if (pollCoalitionFilter === "Centro") {
-      const c = (item.coalition || "").toLowerCase();
-      return (c.startsWith("centro") && !c.includes("centrodestra") && !c.includes("centrosinistra")) || c.includes("terzo polo") || c.includes("liberaldemocratici");
-    }
-    
-    // Check if it's a custom coalition by id or name
-    const customMatch = userCoalitions.find((c) => c.id === pollCoalitionFilter || c.name === pollCoalitionFilter);
-    if (customMatch) {
-      const codes = customMatch.partyCodes.map((c) => (c || "").toUpperCase());
-      return codes.includes((item.code || "").toUpperCase()) || codes.includes((item.name || "").toUpperCase());
-    }
-    return true;
-  });
-
-  // Recharts Poll Data (Pure Electoral Polls - ALL 22 PARTIES)
-  const pollChartData = filteredRankings.map((p: any) => {
-    const partyMatch = parties.find((party) => party.code === p.code || party.name === p.name);
-    const prevVal = p.previous_poll_percentage ?? partyMatch?.previous_poll_percentage ?? p.poll_percentage;
-    return {
-      name: p.code || p.name.slice(0, 8),
-      fullName: p.name,
-      poll: p.poll_percentage,
-      previousPoll: prevVal,
-      trend: p.poll_trend || partyMatch?.poll_trend || "stabile",
-      sources: partyMatch?.poll_sources || "Media YouTrend/SWG/Ipsos",
-      color: p.color
-    };
   });
 
   // Party-by-party stats filtered & sorted
@@ -737,7 +642,6 @@ function DashboardContent() {
                   type="button"
                   onClick={() => {
                     setActiveCoalitionFilter("all");
-                    setPollCoalitionFilter("Tutti");
                   }}
                   className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-all shadow-2xs shrink-0"
                 >
@@ -851,7 +755,7 @@ function DashboardContent() {
             <TrendingUp className={`w-4 h-4 ${activeTab === "sondaggi" ? "text-emerald-600 dark:text-emerald-400" : ""}`} />
             <span>Sondaggi Nazionali</span>
             <span className="text-[10px] px-1.5 py-0.5 rounded-md font-bold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-300">
-              6 Istituti
+              12 Istituti + AI
             </span>
           </button>
 
@@ -993,291 +897,10 @@ function DashboardContent() {
           </div>
         )}
 
-        {/* TAB 2: SONDAGGI (INTENZIONI DI VOTO PURE - SENZA COPERTURE) */}
+        {/* TAB 2: SONDAGGI NAZIONALI (12 ISTITUTI + TRACCIABILITÀ + STIME AI) */}
         {activeTab === "sondaggi" && (
-          <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-7 shadow-2xs space-y-4 sm:space-y-5 scroll-mt-24">
-            {/* Header: Title, Coalition Filters and Update button */}
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-4">
-              <div>
-                <h2 className="text-sm sm:text-base md:text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
-                  <TrendingUp className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0" />
-                  <span>Barometro Elettorale: Intenzioni di Voto</span>
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-                  Media ponderata dei sondaggi elettorali (YouTrend/AGI, SWG Tg La7, Ipsos, Tecnè) aggiornata continuamente.
-                </p>
-              </div>
-
-              {/* Action Toolbar: Coalition Pills + View Mode + Update Button */}
-              <div className="flex flex-wrap items-center justify-between lg:justify-end gap-2 w-full lg:w-auto">
-                <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800/80 p-1 rounded-xl overflow-x-auto scrollbar-none max-w-full">
-                  {pollCoalitionOptions.map((c) => (
-                    <button
-                      key={c.id}
-                      onClick={() => {
-                        setPollCoalitionFilter(c.id);
-                        if (c.id === "Tutti") setActiveCoalitionFilter("all");
-                        else if (c.id === "Maggioranza") setActiveCoalitionFilter("maggioranza");
-                        else if (c.id === "Opposizione") setActiveCoalitionFilter("opposizione");
-                        else if (c.id === "Centro") setActiveCoalitionFilter("centro");
-                        else setActiveCoalitionFilter(c.id);
-                      }}
-                      className={`px-2 sm:px-2.5 py-1 rounded-lg text-[11px] sm:text-xs font-semibold transition-all whitespace-nowrap ${
-                        pollCoalitionFilter === c.id
-                          ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs font-bold"
-                          : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-                      }`}
-                    >
-                      {c.label}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {/* View Mode Toggle: Bar vs Ranking */}
-                  <div className="flex items-center bg-slate-100 dark:bg-slate-800/80 p-1 rounded-xl text-[11px]">
-                    <button
-                      onClick={() => setPollChartType("bar")}
-                      className={`px-2 py-0.5 rounded-lg font-bold transition-all ${
-                        pollChartType === "bar"
-                          ? "bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-2xs"
-                          : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-                      }`}
-                      title="Visualizza grafico a barre verticali"
-                    >
-                      Barre
-                    </button>
-                    <button
-                      onClick={() => setPollChartType("ranking")}
-                      className={`px-2 py-0.5 rounded-lg font-bold transition-all ${
-                        pollChartType === "ranking"
-                          ? "bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-2xs"
-                          : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-                      }`}
-                      title="Visualizza classifica orizzontale compatta"
-                    >
-                      Classifica
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* 10-Minute Auto Crawler Status Pill */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-200/70 dark:border-emerald-800/60 text-xs">
-              <div className="flex items-center gap-2 text-emerald-900 dark:text-emerald-300 font-semibold">
-                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-                <span className="leading-tight">Aggiornamento automatico continuo ogni 10 minuti da ricerche web e rassegne</span>
-              </div>
-              <div className="text-[11px] text-emerald-800 dark:text-emerald-400 font-mono shrink-0">
-                Ultimo check demoscopico: <strong>{lastPollTime || "In tempo reale"}</strong>
-              </div>
-            </div>
-
-            {pollFeedback && (
-              <div className="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-xs text-blue-800 dark:text-blue-300 flex items-center justify-between">
-                <span>{pollFeedback}</span>
-                <Link href="/audit" className="font-bold underline ml-2">
-                  Vedi Registro Modifiche
-                </Link>
-              </div>
-            )}
-
-            {pollCoalitionFilter !== "Tutti" && (
-              <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-2xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200/70 dark:border-blue-900/60 text-xs animate-fadeIn">
-                <div className="flex items-center gap-2 text-slate-900 dark:text-white font-semibold">
-                  <Users className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                  <span>
-                    Consenso Aggregato: <strong className="font-mono text-blue-600 dark:text-blue-400 text-sm">{currentDashboardMetrics.totalPoll}%</strong> ({currentDashboardMetrics.totalParties} forze)
-                  </span>
-                </div>
-                <div className="flex items-center gap-3 text-[11px] font-mono text-slate-600 dark:text-slate-300">
-                  <span>Media Veridicità: <strong className="text-emerald-600 dark:text-emerald-400">{currentDashboardMetrics.avgTruth}%</strong></span>
-                  <span>Media Affidabilità: <strong className="text-blue-600 dark:text-blue-400">{currentDashboardMetrics.avgFinance}%</strong></span>
-                </div>
-              </div>
-            )}
-
-            {/* View 1: Vertical Bar Chart (with generous min-width and horizontal scroll on mobile) */}
-            {pollChartType === "bar" ? (
-              <div className="space-y-1">
-                <div className="sm:hidden flex items-center justify-between text-[10px] text-slate-400 dark:text-slate-500 px-1 font-medium">
-                  <span>Grafico Barometro Elettorale</span>
-                  <span>← Scorri orizzontalmente per vedere tutti i {parties.length || 22} partiti →</span>
-                </div>
-                <div className="overflow-x-auto pb-2 scrollbar-thin rounded-xl">
-                  <div className="min-w-[1200px] h-80 pt-2">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart
-                        data={pollChartData}
-                        margin={{ top: 25, right: 15, left: -10, bottom: 42 }}
-                      >
-                        <CartesianGrid strokeDasharray="3 3" opacity={0.15} vertical={false} />
-                        <XAxis 
-                          dataKey="name" 
-                          interval={0} 
-                          angle={-18} 
-                          textAnchor="end" 
-                          tick={{ fontSize: 11, fontWeight: 700, fill: "#64748b" }}
-                        />
-                        <YAxis tick={{ fontSize: 10, fill: "#64748b" }} unit="%" domain={[0, 'dataMax + 4']} />
-                        <Tooltip
-                          content={({ active, payload }) => {
-                            if (active && payload && payload.length) {
-                              const data = payload[0].payload;
-                              return (
-                                <div className="p-3.5 bg-slate-900/95 backdrop-blur-md text-white rounded-2xl shadow-xl text-xs space-y-2 border border-slate-700 min-w-[210px] pointer-events-none">
-                                  <div className="font-bold text-sm flex items-center gap-2">
-                                    <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: data.color }} />
-                                    <span>{data.fullName}</span>
-                                  </div>
-                                  <div className="flex items-baseline justify-between pt-1 border-t border-slate-800">
-                                    <span className="text-slate-400 text-xs">Rilevazione Attuale:</span>
-                                    <span className="text-lg font-black text-white font-mono">{data.poll}%</span>
-                                  </div>
-                                  <div className="flex items-center justify-between text-[11px]">
-                                    <span className="text-slate-400">Rilevazione Precedente:</span>
-                                    <span className="font-semibold text-slate-300 font-mono">{data.previousPoll ?? data.poll}%</span>
-                                  </div>
-                                  <div className="flex items-center justify-between text-[11px]">
-                                    <span className="text-slate-400">Variazione vs Precedente:</span>
-                                    <span className={`font-bold px-1.5 py-0.2 rounded ${
-                                      data.trend?.includes("+")
-                                        ? "bg-emerald-950 text-emerald-400"
-                                        : data.trend?.includes("-")
-                                        ? "bg-rose-950 text-rose-400"
-                                        : "bg-slate-800 text-slate-300"
-                                    }`}>
-                                      {data.trend || "stabile"}
-                                    </span>
-                                  </div>
-                                  {data.sources && (
-                                    <div className="text-[10px] text-slate-400 pt-1.5 border-t border-slate-800 leading-tight">
-                                      {data.sources}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            }
-                            return null;
-                          }}
-                        />
-                        <Bar dataKey="poll" name="Percentuale di Voto (%)" radius={[8, 8, 0, 0]}>
-                          {pollChartData.map((entry, index) => (
-                            <Cell key={`cell-${index}`} fill={entry.color || "#3b82f6"} />
-                          ))}
-                          <LabelList 
-                            dataKey="poll" 
-                            position="top" 
-                            offset={6}
-                            formatter={(val: any) => `${val}%`} 
-                            className="text-[11px] font-bold fill-slate-700 dark:fill-slate-200" 
-                          />
-                        </Bar>
-                      </BarChart>
-                    </ResponsiveContainer>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              /* View 2: Clean Horizontal Progress Ranking (100% Anti-overlap on any phone screen) */
-              <div className="space-y-2.5 py-2">
-                {pollChartData.map((item, index) => {
-                  const maxVal = Math.max(...pollChartData.map((d: any) => d.poll || 0), 30);
-                  const widthPct = Math.max(6, Math.min(100, ((item.poll || 0) / maxVal) * 100));
-                  return (
-                    <div 
-                      key={item.name || index} 
-                      className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-100 dark:border-slate-800 flex items-center gap-3 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800/80"
-                    >
-                      <div className="w-16 sm:w-20 shrink-0 flex items-center gap-1.5">
-                        <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: item.color }} />
-                        <span className="font-bold text-xs text-slate-900 dark:text-white truncate">{item.name}</span>
-                      </div>
-
-                      <div className="flex-1 min-w-0">
-                        <div className="h-3.5 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
-                          <div 
-                            className="h-full rounded-full transition-all duration-500" 
-                            style={{ width: `${widthPct}%`, backgroundColor: item.color }} 
-                          />
-                        </div>
-                      </div>
-
-                      <div className="w-28 shrink-0 text-right flex items-center justify-end gap-1.5">
-                        <span className="font-black text-xs sm:text-sm font-mono text-slate-900 dark:text-white">{item.poll}%</span>
-                        <span className="text-[10px] text-slate-400 font-mono">(prec: {item.previousPoll ?? item.poll}%)</span>
-                        <span className={`text-[10px] font-bold px-1 rounded ${
-                          item.trend?.includes("+")
-                            ? "text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60"
-                            : item.trend?.includes("-")
-                            ? "text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/60"
-                            : "text-slate-400 bg-slate-100 dark:bg-slate-800"
-                        }`}>
-                          {item.trend || "stabile"}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Polls Cards Grid (Clean Electoral View - NO coperture) */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-2">
-              {filteredRankings.map((item, idx) => {
-                const partyMatch = parties.find((p) => p.code === item.code || p.name === item.name);
-                const trendStr = item.poll_trend || partyMatch?.poll_trend || "stabile";
-                const prevPct = item.previous_poll_percentage ?? partyMatch?.previous_poll_percentage ?? item.poll_percentage;
-                const sourceStr = partyMatch?.poll_sources || "Media ponderata 6 istituti (SWG, YouTrend/AGI, Ipsos, Tecnè, BiDiMedia, Noto)";
-                
-                return (
-                  <Link
-                    key={idx}
-                    href={`/parties?code=${item.code}`}
-                    className="p-4 rounded-2xl bg-slate-50/70 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 transition-all flex flex-col justify-between group shadow-2xs hover:shadow-xs"
-                  >
-                    <div>
-                      <div className="flex items-start justify-between gap-2 mb-2">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <span className="w-3.5 h-3.5 rounded-full shrink-0 shadow-xs" style={{ backgroundColor: item.color }} />
-                          <div className="min-w-0">
-                            <span className="font-bold text-sm text-slate-900 dark:text-white group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors leading-snug block">
-                              {item.name}
-                            </span>
-                            <span className="text-[11px] text-slate-500 block leading-tight">
-                              {item.coalition}
-                            </span>
-                          </div>
-                        </div>
-
-                        <div className="text-right shrink-0">
-                          <div className="text-lg font-black text-slate-900 dark:text-white font-mono leading-none">
-                            {item.poll_percentage}%
-                          </div>
-                          <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                            Prec: {prevPct}%
-                          </div>
-                          <span className={`inline-block text-[10px] font-bold px-1.5 py-0.2 rounded mt-1 ${
-                            trendStr.includes("+")
-                              ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-400"
-                              : trendStr.includes("-")
-                              ? "bg-rose-50 text-rose-700 dark:bg-rose-950/80 dark:text-rose-400"
-                              : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
-                          }`}>
-                            {trendStr}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="text-[10px] text-slate-400 pt-2.5 border-t border-slate-200/60 dark:border-slate-700/60 leading-tight">
-                      {sourceStr}
-                    </div>
-                  </Link>
-                );
-              })}
-            </div>
+          <div className="space-y-5 scroll-mt-24">
+            <NationalPollsObservatory onSynced={loadData} />
           </div>
         )}
 
@@ -1434,10 +1057,8 @@ function DashboardContent() {
                             onClick={() => {
                               if (isActive) {
                                 setActiveCoalitionFilter("all");
-                                setPollCoalitionFilter("Tutti");
                               } else {
                                 setActiveCoalitionFilter(uc.id);
-                                setPollCoalitionFilter(uc.id);
                               }
                             }}
                             className={`w-full py-1.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 ${

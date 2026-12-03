@@ -143,11 +143,15 @@ def merge_or_update_policy_proposal(
     if item.impatto_economico.fattibilita_finanziaria:
         existing.fattibilita_finanziaria = item.impatto_economico.fattibilita_finanziaria
 
-    # Update fact-check verification
+    # Update fact-check verification & Dual Verification JSON payloads
     from app.ai.fact_checker import calculate_proposal_truthfulness_score
     if item.fact_check.status:
         existing.fact_check_status = item.fact_check.status
-        existing.truth_score = calculate_proposal_truthfulness_score(item.fact_check.status)
+        existing.truth_score = (
+            item.truth_score
+            if getattr(item, "truth_score", None) is not None
+            else calculate_proposal_truthfulness_score(item.fact_check.status)
+        )
 
     if item.fact_check.motivazione_oggettiva:
         existing.fact_check_motivazione = item.fact_check.motivazione_oggettiva
@@ -155,8 +159,34 @@ def merge_or_update_policy_proposal(
     if item.fact_check.fonte_verifica:
         existing.fact_check_fonte = item.fact_check.fonte_verifica
 
+    if getattr(item, "programmatic_statement", None):
+        existing.programmatic_statement = json.dumps(item.programmatic_statement, ensure_ascii=False)
+    if getattr(item, "economic_analysis", None):
+        existing.economic_analysis_json = json.dumps(item.economic_analysis, ensure_ascii=False)
+        existing.economic_feasibility_score = item.economic_feasibility_score or item.economic_analysis.get("fattibilita_economica_score")
+        existing.economic_feasibility_verdict = item.economic_feasibility_verdict or item.economic_analysis.get("verdetto_fattibilita")
+    if getattr(item, "veracity_analysis", None):
+        existing.veracity_analysis_json = json.dumps(item.veracity_analysis, ensure_ascii=False)
+
+    # Append corroborating web source to evidence_sources_json (multi-source traceability)
+    try:
+        ev_list = json.loads(existing.evidence_sources_json) if getattr(existing, "evidence_sources_json", None) else []
+        if not isinstance(ev_list, list):
+            ev_list = []
+    except Exception:
+        ev_list = []
+    new_src_url = item.fonte_url or url
+    if new_src_url and not any(isinstance(s, dict) and s.get("url") == new_src_url for s in ev_list):
+        ev_list.append({
+            "title": title or item.dichiarazione_sintesi[:90],
+            "source": source_name or "Web Nazionale",
+            "url": new_src_url,
+            "date": dt.strftime("%Y-%m-%d") if dt else "",
+        })
+        existing.evidence_sources_json = json.dumps(ev_list[-8:], ensure_ascii=False)
+
     # Update tracking metadata and newer timestamp
-    existing.fonte_url = item.fonte_url or url
+    existing.fonte_url = new_src_url
     if title:
         existing.fonte_titolo = title
     if source_name:

@@ -94,12 +94,13 @@ def get_party_detail(party_code_or_id: str, db: Session = Depends(get_db)):
     for prop in proposals:
         topic_counts[prop.macro_argomento] = topic_counts.get(prop.macro_argomento, 0) + 1
 
+    from app.api.proposals import serialize_proposal_detail
     return {
         "party": PoliticalPartySchema.model_validate(party),
         "total_proposals": len(proposals),
         "topic_distribution": topic_counts,
         "dossier": dossier_dict,
-        "proposals": [PoliticalProposalDetail.model_validate(p) for p in proposals]
+        "proposals": [serialize_proposal_detail(p, party.color or "#3b82f6") for p in proposals]
     }
 
 @router.post("/update-polls")

@@ -129,32 +129,50 @@ async def run_pipeline_scan():
                     if db.query(PoliticalProposal).filter(PoliticalProposal.content_hash == item_hash).first():
                         continue
                     dt = datetime.datetime.fromisoformat(item.timestamp) if item.timestamp else art["published_at"]
-                    feas, fc_st, fc_mot, fc_src, init_truth_score = analyze_feasibility_and_factcheck(
-                        partito=party_obj.name,
-                        macro_argomento=item.macro_argomento,
-                        sintesi=item.dichiarazione_sintesi,
-                        costo_stimato=item.impatto_economico.costo_stimato,
-                        coperture=item.impatto_economico.coperture_dichiarate,
-                        raw_text=raw_text,
-                        tipo_azione=item.tipo_azione
-                    )
+                    econ = item.economic_analysis
+                    ver = item.veracity_analysis
+                    if not econ or not ver:
+                        from app.ai.verification_engine import run_dual_verification_deterministic
+                        dual = run_dual_verification_deterministic(
+                            partito=party_obj.name,
+                            macro_argomento=item.macro_argomento,
+                            sintesi=item.dichiarazione_sintesi,
+                            costo_stimato=item.impatto_economico.costo_stimato,
+                            coperture_dichiarate=item.impatto_economico.coperture_dichiarate,
+                            raw_text=raw_text,
+                            tipo_azione=item.tipo_azione,
+                        )
+                        econ = dual["economic_analysis"]
+                        ver = dual["veracity_analysis"]
+                    ev_sources = [{
+                        "title": art["title"],
+                        "source": art["source_name"],
+                        "url": item.fonte_url or art["url"],
+                        "date": dt.strftime("%Y-%m-%d") if dt else "",
+                    }]
                     proposal_record = PoliticalProposal(
                         party_id=party_id,
                         partito=party_obj.name,
                         macro_argomento=item.macro_argomento,
                         dichiarazione_sintesi=item.dichiarazione_sintesi,
+                        programmatic_statement=json.dumps(item.programmatic_statement, ensure_ascii=False) if item.programmatic_statement else None,
                         tipo_azione=item.tipo_azione,
-                        costo_stimato=item.impatto_economico.costo_stimato,
-                        coperture_dichiarate=item.impatto_economico.coperture_dichiarate,
-                        fattibilita_finanziaria=item.impatto_economico.fattibilita_finanziaria or feas,
-                        fact_check_status=fc_st,
-                        fact_check_motivazione=fc_mot,
-                        fact_check_fonte=fc_src,
-                        truth_score=init_truth_score,
+                        costo_stimato=econ["costo_stimato"],
+                        coperture_dichiarate=econ["coperture_dichiarate"],
+                        fattibilita_finanziaria=item.impatto_economico.fattibilita_finanziaria or econ["sintesi_fattibilita"],
+                        economic_feasibility_score=econ["fattibilita_economica_score"],
+                        economic_feasibility_verdict=econ["verdetto_fattibilita"],
+                        economic_analysis_json=json.dumps(econ, ensure_ascii=False),
+                        fact_check_status=ver["status"],
+                        fact_check_motivazione=ver["sintesi_veridicita"],
+                        fact_check_fonte=ver["fonti_verifica"][0] if ver.get("fonti_verifica") else item.fact_check.fonte_verifica,
+                        truth_score=ver["truth_score"],
+                        veracity_analysis_json=json.dumps(ver, ensure_ascii=False),
                         fonte_url=item.fonte_url or art["url"],
                         fonte_titolo=art["title"],
                         fonte_testata=art["source_name"],
                         raw_text=raw_text,
+                        evidence_sources_json=json.dumps(ev_sources, ensure_ascii=False),
                         content_hash=item_hash,
                         embedding=emb_json,
                         timestamp=dt

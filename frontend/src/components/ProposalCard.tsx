@@ -71,7 +71,7 @@ export function ProposalCard({ proposal }: ProposalCardProps) {
           </div>
 
           <div>
-            {/* Institutional Fact-Check Badge & Cost Estimate */}
+            {/* Dual Verification Badges: (1) Economic Feasibility & (2) Idea Veracity */}
             <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-1.5 mb-3 text-[11px]">
               <StatusBadge
                 status={proposal.fact_check_status}
@@ -79,12 +79,39 @@ export function ProposalCard({ proposal }: ProposalCardProps) {
                 size="sm"
               />
 
+              {proposal.economic_feasibility_score !== undefined && proposal.economic_feasibility_score !== null && (
+                <span
+                  title={`Verifica 1 — Fattibilità Economica & Impatto Reale: ${proposal.economic_feasibility_verdict || ""}`}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border font-semibold text-[10px] whitespace-nowrap ${
+                    proposal.economic_feasibility_score >= 75
+                      ? "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70"
+                      : proposal.economic_feasibility_score >= 55
+                      ? "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800/70"
+                      : proposal.economic_feasibility_score >= 30
+                      ? "bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70"
+                      : "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/70"
+                  }`}
+                >
+                  <Coins className="w-2.5 h-2.5 shrink-0" />
+                  <span className="font-mono font-bold">{Math.round(proposal.economic_feasibility_score)}%</span>
+                  <span className="opacity-40">•</span>
+                  <span>
+                    {proposal.economic_feasibility_score >= 75
+                      ? "Fattibile"
+                      : proposal.economic_feasibility_score >= 55
+                      ? "Condizionata"
+                      : proposal.economic_feasibility_score >= 30
+                      ? "Critica"
+                      : "Non Fattibile"}
+                  </span>
+                </span>
+              )}
+
               <span 
-                title="Fattibilità Economica: compatibilità con l'Art. 81 Costituzione e coperture di bilancio"
+                title="Stima di costo ex Art. 81 Costituzione"
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100/90 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-700/70"
               >
-                <Coins className="w-2.5 h-2.5 text-amber-500 shrink-0" />
-                <span className="font-medium truncate max-w-[145px] text-[10px]">
+                <span className="font-medium truncate max-w-[140px] text-[10px]">
                   {proposal.costo_stimato && proposal.costo_stimato.trim() !== ""
                     ? proposal.costo_stimato
                     : "Non quantificato"}

@@ -83,34 +83,46 @@ class PolicyDistillerAgent:
         return distilled
 
 class FiscalAuditorAgent:
-    """Agent 3: Cross-references distilled proposals with MEF, ISTAT, and Corte dei Conti parameters."""
+    """Agent 3: Runs Dual Verification (Economic Coverage & World Impact + Epistemic Veracity) & Programmatic Reformulation."""
     
     @staticmethod
     def audit(proposal_item: Dict[str, Any]) -> Dict[str, Any]:
-        fiscal_info = calculate_fiscal_impact_and_coverage(
+        from app.ai.verification_engine import run_dual_verification_deterministic
+        from app.ai.programmatic_reformulator import build_programmatic_declaration_deterministic
+
+        dual = run_dual_verification_deterministic(
             partito=proposal_item["party"],
             macro_argomento=proposal_item["topic"],
             sintesi=proposal_item["synthesis"],
             costo_stimato=proposal_item.get("cost"),
-            coperture_dichiarate=proposal_item.get("coverage")
+            coperture_dichiarate=proposal_item.get("coverage"),
+            raw_text=proposal_item.get("raw_text", ""),
+            tipo_azione=proposal_item.get("action_type", ""),
         )
-        feas, fc_status, fc_mot, fc_src, truth_score = analyze_feasibility_and_factcheck(
+        prog = build_programmatic_declaration_deterministic(
             partito=proposal_item["party"],
             macro_argomento=proposal_item["topic"],
             sintesi=proposal_item["synthesis"],
-            costo_stimato=fiscal_info["costo_stimato"],
-            coperture=fiscal_info["coperture_dichiarate"],
+            tipo_azione=proposal_item.get("action_type", "Dichiarazione programmatica"),
             raw_text=proposal_item.get("raw_text", ""),
-            tipo_azione=proposal_item.get("action_type", "")
+            fonte_testata=proposal_item.get("source_name"),
+            fonte_titolo=proposal_item.get("source_title"),
         )
+        econ = dual["economic_analysis"]
+        ver = dual["veracity_analysis"]
         audited = dict(proposal_item)
-        audited["cost"] = fiscal_info["costo_stimato"]
-        audited["coverage"] = fiscal_info["coperture_dichiarate"]
-        audited["feasibility"] = fiscal_info["fattibilita_finanziaria"] or feas
-        audited["fact_check_status"] = fc_status
-        audited["fact_check_motivazione"] = fc_mot
-        audited["fact_check_fonte"] = fc_src
-        audited["truth_score"] = truth_score
+        audited["cost"] = econ["costo_stimato"]
+        audited["coverage"] = econ["coperture_dichiarate"]
+        audited["feasibility"] = econ["sintesi_fattibilita"]
+        audited["economic_feasibility_score"] = econ["fattibilita_economica_score"]
+        audited["economic_feasibility_verdict"] = econ["verdetto_fattibilita"]
+        audited["economic_analysis"] = econ
+        audited["veracity_analysis"] = ver
+        audited["programmatic_statement"] = prog
+        audited["fact_check_status"] = ver["status"]
+        audited["fact_check_motivazione"] = ver["sintesi_veridicita"]
+        audited["fact_check_fonte"] = ver["fonti_verifica"][0] if ver.get("fonti_verifica") else "https://www.parlamento.it/leg19"
+        audited["truth_score"] = ver["truth_score"]
         return audited
 
 class ConsensusArbiterAgent:
@@ -184,6 +196,14 @@ class ConsensusArbiterAgent:
                 matching_existing.costo_stimato = item["cost"]
                 matching_existing.coperture_dichiarate = item["coverage"]
                 matching_existing.fattibilita_finanziaria = item["feasibility"]
+                if item.get("programmatic_statement"):
+                    matching_existing.programmatic_statement = json.dumps(item["programmatic_statement"], ensure_ascii=False)
+                if item.get("economic_analysis"):
+                    matching_existing.economic_analysis_json = json.dumps(item["economic_analysis"], ensure_ascii=False)
+                    matching_existing.economic_feasibility_score = item.get("economic_feasibility_score")
+                    matching_existing.economic_feasibility_verdict = item.get("economic_feasibility_verdict")
+                if item.get("veracity_analysis"):
+                    matching_existing.veracity_analysis_json = json.dumps(item["veracity_analysis"], ensure_ascii=False)
                 matching_existing.fact_check_status = item["fact_check_status"]
                 matching_existing.fact_check_motivazione = item["fact_check_motivazione"]
                 matching_existing.fact_check_fonte = item["fact_check_fonte"]
@@ -220,14 +240,19 @@ class ConsensusArbiterAgent:
                     partito=p_name,
                     macro_argomento=topic,
                     dichiarazione_sintesi=synthesis,
+                    programmatic_statement=json.dumps(item["programmatic_statement"], ensure_ascii=False) if item.get("programmatic_statement") else None,
                     tipo_azione=item["action_type"],
                     costo_stimato=item["cost"],
                     coperture_dichiarate=item["coverage"],
                     fattibilita_finanziaria=item["feasibility"],
+                    economic_feasibility_score=item.get("economic_feasibility_score"),
+                    economic_feasibility_verdict=item.get("economic_feasibility_verdict"),
+                    economic_analysis_json=json.dumps(item["economic_analysis"], ensure_ascii=False) if item.get("economic_analysis") else None,
                     fact_check_status=item["fact_check_status"],
                     fact_check_motivazione=item["fact_check_motivazione"],
                     fact_check_fonte=item["fact_check_fonte"],
                     truth_score=item.get("truth_score", calculate_proposal_truthfulness_score(item["fact_check_status"])),
+                    veracity_analysis_json=json.dumps(item["veracity_analysis"], ensure_ascii=False) if item.get("veracity_analysis") else None,
                     fonte_url=item["source_url"],
                     fonte_titolo=item["source_title"],
                     fonte_testata=item["source_name"],

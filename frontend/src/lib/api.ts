@@ -68,27 +68,108 @@ export interface AIDossierData {
   ultimo_aggiornamento_web: string;
 }
 
+export interface ProgrammaticStatement {
+  titolo_programmatico: string;
+  dichiarazione_programmatica: string;
+  strumento_attuativo?: string;
+  destinatari?: string;
+  orizzonte_temporale?: string;
+  parametri_chiave?: string[];
+  evidenza_originale?: string;
+  fonte_originale?: string;
+  reformulated_by?: string;
+}
+
+export interface EconomicWorldImpact {
+  conti_pubblici_mercati: string;
+  famiglie_lavoro: string;
+  imprese_economia: string;
+  servizi_societa_mondo: string;
+}
+
+export interface EconomicAnalysis {
+  costo_stimato: string;
+  costo_numerico_mld: number;
+  impatto_pil_pct: number;
+  impatto_manovra_pct: number;
+  impatto_deficit_pil_punti: number;
+  coperture_dichiarate: string;
+  classificazione_copertura: string;
+  da_dove_arrivano_i_soldi: string;
+  copertura_percentuale: number;
+  fattibilita_economica_score: number;
+  verdetto_fattibilita: string;
+  impatto_mondo_reale: EconomicWorldImpact;
+  sintesi_fattibilita: string;
+  fonti_economiche?: string[];
+}
+
+export interface EpistemicAssumption {
+  ipotesi: string;
+  valutazione: string;
+  spiegazione: string;
+}
+
+export interface VeracityAnalysis {
+  status: string;
+  truth_score: number;
+  fondatezza_teorica_label: string;
+  dimensioni_epistemiche: {
+    evidenza_empirica: number;
+    solidita_teoria: number;
+    coerenza_giuridica: number;
+    realismo_operativo: number;
+  };
+  ipotesi_sottostanti: EpistemicAssumption[];
+  evidenze_a_supporto: string[];
+  evidenze_critiche: string[];
+  sintesi_veridicita: string;
+  fonti_verifica?: string[];
+}
+
+export interface EvidenceSourceItem {
+  title: string;
+  source: string;
+  url: string;
+  date?: string;
+}
+
 export interface PoliticalProposal {
   id: number;
   party_id?: number;
   partito: string;
   macro_argomento: string;
   dichiarazione_sintesi: string;
+  programmatic_statement?: ProgrammaticStatement | string | null;
   tipo_azione: string;
   costo_stimato: string;
   coperture_dichiarate: string;
   fattibilita_finanziaria?: string;
+  economic_feasibility_score?: number | null;
+  economic_feasibility_verdict?: string | null;
+  economic_analysis?: EconomicAnalysis | null;
   fact_check_status: string;
   fact_check_motivazione?: string;
   fact_check_fonte?: string;
   truth_score?: number;
+  veracity_analysis?: VeracityAnalysis | null;
   fonte_url: string;
   fonte_titolo?: string;
   fonte_testata?: string;
   raw_text?: string;
+  evidence_sources?: EvidenceSourceItem[] | null;
   timestamp: string;
   created_at: string;
   party_color?: string;
+}
+
+export interface CustomIdeaAnalysisResponse {
+  partito: string;
+  macro_argomento: string;
+  programmatic_declaration: ProgrammaticStatement;
+  economic_analysis: EconomicAnalysis;
+  veracity_analysis: VeracityAnalysis;
+  verified_by: string;
 }
 
 export interface ComparisonCell {
@@ -120,6 +201,9 @@ export interface CitationItem {
   fonte_url: string;
   timestamp: string;
   fact_check_status: string;
+  truth_score?: number | null;
+  economic_feasibility_score?: number | null;
+  economic_feasibility_verdict?: string | null;
 }
 
 export interface ChatQueryResponse {
@@ -127,6 +211,8 @@ export interface ChatQueryResponse {
   neutrality_disclaimer: string;
   mode: string;
   citations: CitationItem[];
+  followups?: string[];
+  provider?: string;
 }
 
 export interface InstitutionalBenchmark {
@@ -383,6 +469,216 @@ export async function triggerPollUpdate(): Promise<{ status: string; message: st
     headers: { "Content-Type": "application/json" }
   });
   if (!res.ok) throw new Error("Errore nell'aggiornamento dei sondaggi elettorali");
+  return res.json();
+}
+
+// -------------------------------------------------------------
+// Dual Verification & Live Idea Analyzer API
+// -------------------------------------------------------------
+
+export async function reverifyProposal(proposalId: number): Promise<PoliticalProposal> {
+  const res = await fetch(`${API_BASE_URL}/api/proposals/${proposalId}/reverify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+  });
+  if (!res.ok) throw new Error("Errore nella ri-verifica AI della proposta");
+  return res.json();
+}
+
+export async function analyzeCustomIdea(payload: {
+  idea_text: string;
+  partito?: string;
+  macro_argomento?: string;
+  costo_stimato?: string;
+  coperture_dichiarate?: string;
+}): Promise<CustomIdeaAnalysisResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/proposals/analyze-idea`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Errore nell'analisi AI dell'idea politica");
+  }
+  return res.json();
+}
+
+// -------------------------------------------------------------
+// Precision National Polls Observatory & AI Forecasts API
+// -------------------------------------------------------------
+
+export interface PollPartyConsensus {
+  party_code: string;
+  party_name: string;
+  coalition: string;
+  color: string;
+  leader?: string | null;
+  percentage: number;
+  ci_low: number;
+  ci_high: number;
+  margin_of_error: number;
+  previous_7d: number;
+  delta_7d: number;
+  trend_7d: string;
+  previous_30d: number;
+  delta_30d: number;
+  trend_30d: string;
+  observations_count: number;
+  institutes_count: number;
+  volatility: number;
+  rosatellum_status: string;
+}
+
+export interface PollCoalitionSummary {
+  name: string;
+  color: string;
+  party_codes: string[];
+  percentage: number;
+  ci_low: number;
+  ci_high: number;
+  margin_of_error: number;
+  delta_30d: number;
+  trend_30d: string;
+}
+
+export interface PollsSummaryResponse {
+  generated_at: string;
+  latest_poll_date: string;
+  window_days: number;
+  half_life_days: number;
+  total_observations: number;
+  live_web_observations: number;
+  active_institutes_count: number;
+  parties: PollPartyConsensus[];
+  coalitions: PollCoalitionSummary[];
+  house_effects: Record<string, Record<string, number>>;
+  methodology: string;
+}
+
+export interface PollInstituteMatrixItem {
+  code: string;
+  name: string;
+  commissioner?: string;
+  methodology: string;
+  reliability_grade: string;
+  reliability_weight: number;
+  sample_size: number;
+  margin_of_error: number;
+  official_website?: string;
+  latest_poll_date: string;
+  latest_source_url?: string;
+  total_observations: number;
+  live_observations: number;
+  latest_values: Record<string, number>;
+  house_effects: Record<string, number>;
+}
+
+export interface PollsInstitutesResponse {
+  total_institutes: number;
+  institutes: PollInstituteMatrixItem[];
+  consensus_by_party: Record<string, number>;
+}
+
+export interface PollPartyForecast {
+  party_code: string;
+  party_name: string;
+  coalition: string;
+  color: string;
+  current: number;
+  weekly_velocity: number;
+  volatility: number;
+  momentum_label: string;
+  rosatellum_status: string;
+  forecast_30d: number;
+  ci_30d_low: number;
+  ci_30d_high: number;
+  forecast_60d: number;
+  ci_60d_low: number;
+  ci_60d_high: number;
+  forecast_90d: number;
+  ci_90d_low: number;
+  ci_90d_high: number;
+}
+
+export interface PollCoalitionForecast {
+  name: string;
+  color: string;
+  current: number;
+  forecast_30d: number;
+  forecast_90d: number;
+  delta_90d: number;
+}
+
+export interface PollsForecastsResponse {
+  generated_at: string;
+  model_name: string;
+  parameters: Record<string, number>;
+  ai_briefing: string;
+  party_forecasts: PollPartyForecast[];
+  coalition_forecasts: PollCoalitionForecast[];
+  combined_timeline: Array<Record<string, any>>;
+}
+
+export interface PollObservationItem {
+  id: number;
+  institute_code: string;
+  institute_name: string;
+  commissioner?: string;
+  party_code: string;
+  party_name?: string;
+  percentage: number;
+  sample_size: number;
+  margin_of_error: number;
+  methodology: string;
+  poll_date: string;
+  source_url?: string;
+  source_title?: string;
+  is_verified_live: boolean;
+}
+
+export interface PollsObservationsResponse {
+  total: number;
+  observations: PollObservationItem[];
+}
+
+export async function fetchPollsSummary(windowDays: number = 60): Promise<PollsSummaryResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/polls/summary?window_days=${windowDays}`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Errore nel recupero del consenso sondaggi nazionali");
+  return res.json();
+}
+
+export async function fetchPollsInstitutes(): Promise<PollsInstitutesResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/polls/institutes`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Errore nel recupero della matrice degli istituti demoscopici");
+  return res.json();
+}
+
+export async function fetchPollsForecasts(daysHistory: number = 90): Promise<PollsForecastsResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/polls/forecasts?days_history=${daysHistory}`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Errore nel recupero delle stime e proiezioni AI dei sondaggi");
+  return res.json();
+}
+
+export async function fetchPollsObservations(params?: {
+  institute?: string;
+  party?: string;
+  only_live?: boolean;
+  limit?: number;
+}): Promise<PollsObservationsResponse> {
+  const q = new URLSearchParams();
+  if (params?.institute && params.institute !== "Tutti") q.set("institute", params.institute);
+  if (params?.party && params.party !== "Tutti") q.set("party", params.party);
+  if (params?.only_live) q.set("only_live", "true");
+  if (params?.limit) q.set("limit", String(params.limit));
+  const res = await fetch(`${API_BASE_URL}/api/polls/observations?${q.toString()}`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Errore nel recupero delle rilevazioni individuali");
+  return res.json();
+}
+
+export async function syncNationalPolls(): Promise<{ status: string; message: string; updated_parties_count: number; summary: PollsSummaryResponse }> {
+  const res = await fetch(`${API_BASE_URL}/api/polls/sync`, { method: "POST" });
+  if (!res.ok) throw new Error("Errore nella sincronizzazione dei sondaggi nazionali");
   return res.json();
 }
 

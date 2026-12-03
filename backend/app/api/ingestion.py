@@ -132,15 +132,33 @@ async def ingest_manual(req: IngestionRequest, db: Session = Depends(get_db)):
         # Per-item unique hash prevents IntegrityError when 2+ proposals come from the same article
         item_hash = compute_content_hash(f"{canonical_party}_{item.macro_argomento}_{item.dichiarazione_sintesi}")
 
-        feas_fc, fc_st, fc_mot, fc_src, truth_sc = analyze_feasibility_and_factcheck(
-            partito=canonical_party,
-            macro_argomento=item.macro_argomento,
-            sintesi=item.dichiarazione_sintesi,
-            costo_stimato=item.impatto_economico.costo_stimato,
-            coperture=item.impatto_economico.coperture_dichiarate,
-            raw_text=text[:2000],
-            tipo_azione=item.tipo_azione
-        )
+        # Preserve dual verification from extractor (or enrich via hybrid LLM if available)
+        econ = item.economic_analysis
+        ver = item.veracity_analysis
+        if not econ or not ver:
+            from app.ai.verification_engine import run_dual_verification
+            dual = await run_dual_verification(
+                partito=canonical_party,
+                macro_argomento=item.macro_argomento,
+                sintesi=item.dichiarazione_sintesi,
+                costo_stimato=item.impatto_economico.costo_stimato,
+                coperture_dichiarate=item.impatto_economico.coperture_dichiarate,
+                raw_text=text[:2000],
+                tipo_azione=item.tipo_azione,
+                use_llm=True,
+            )
+            econ = dual["economic_analysis"]
+            ver = dual["veracity_analysis"]
+            item.economic_analysis = econ
+            item.veracity_analysis = ver
+            item.economic_feasibility_score = econ["fattibilita_economica_score"]
+            item.economic_feasibility_verdict = econ["verdetto_fattibilita"]
+            item.truth_score = ver["truth_score"]
+
+        fc_st = ver["status"]
+        fc_mot = ver["sintesi_veridicita"]
+        fc_src = ver["fonti_verifica"][0] if ver.get("fonti_verifica") else item.fact_check.fonte_verifica
+        truth_sc = ver["truth_score"]
         item.fact_check.status = fc_st
         item.fact_check.motivazione_oggettiva = fc_mot
         item.fact_check.fonte_verifica = fc_src
@@ -192,23 +210,30 @@ async def ingest_manual(req: IngestionRequest, db: Session = Depends(get_db)):
             if existing_hash_rec:
                 proposal_record = existing_hash_rec
             else:
+                ev_sources = [{"title": title, "source": "Inserimento Diretto / Scraper", "url": item.fonte_url or url, "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")}]
                 proposal_record = PoliticalProposal(
                     party_id=party_id,
                     partito=canonical_party,
                     macro_argomento=item.macro_argomento,
                     dichiarazione_sintesi=item.dichiarazione_sintesi,
+                    programmatic_statement=json.dumps(item.programmatic_statement, ensure_ascii=False) if item.programmatic_statement else None,
                     tipo_azione=item.tipo_azione,
-                    costo_stimato=item.impatto_economico.costo_stimato,
-                    coperture_dichiarate=item.impatto_economico.coperture_dichiarate,
-                    fattibilita_finanziaria=item.impatto_economico.fattibilita_finanziaria or feas_fc,
+                    costo_stimato=econ["costo_stimato"],
+                    coperture_dichiarate=econ["coperture_dichiarate"],
+                    fattibilita_finanziaria=econ["sintesi_fattibilita"],
+                    economic_feasibility_score=econ["fattibilita_economica_score"],
+                    economic_feasibility_verdict=econ["verdetto_fattibilita"],
+                    economic_analysis_json=json.dumps(econ, ensure_ascii=False),
                     fact_check_status=fc_st,
                     fact_check_motivazione=fc_mot,
                     fact_check_fonte=fc_src,
                     truth_score=truth_sc,
+                    veracity_analysis_json=json.dumps(ver, ensure_ascii=False),
                     fonte_url=item.fonte_url or url,
                     fonte_titolo=title,
                     fonte_testata="Inserimento Diretto / Scraper",
                     raw_text=text[:2000],
+                    evidence_sources_json=json.dumps(ev_sources, ensure_ascii=False),
                     content_hash=item_hash,
                     embedding=emb_json,
                     timestamp=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
@@ -229,8 +254,8 @@ async def ingest_manual(req: IngestionRequest, db: Session = Depends(get_db)):
                 db.commit()
                 db.refresh(proposal_record)
         
-        detail = PoliticalProposalDetail.model_validate(proposal_record)
-        detail.party_color = party_obj.color if party_obj else "#3b82f6"
+        from app.api.proposals import serialize_proposal_detail
+        detail = serialize_proposal_detail(proposal_record, party_obj.color if party_obj else "#3b82f6")
         saved_proposals.append(detail)
         
     return saved_proposals

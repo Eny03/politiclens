@@ -31,6 +31,7 @@ from app.api.ingestion import router as ingestion_router
 from app.api.stats import router as stats_router
 from app.api.audit import router as audit_router, seed_audit_history_if_empty
 from app.api.admin import router as admin_router
+from app.api.polls import router as polls_router
 
 # Ensure all database tables including visitor_logs are created on startup
 Base.metadata.create_all(bind=engine)
@@ -51,7 +52,13 @@ def seed_database_if_empty():
                 ("political_parties", "poll_sources", "VARCHAR(255)"),
                 ("political_parties", "truthfulness_score", "FLOAT"),
                 ("political_parties", "financial_reliability_score", "FLOAT"),
-                ("political_proposals", "truth_score", "FLOAT")
+                ("political_proposals", "truth_score", "FLOAT"),
+                ("political_proposals", "programmatic_statement", "TEXT"),
+                ("political_proposals", "economic_feasibility_score", "FLOAT"),
+                ("political_proposals", "economic_feasibility_verdict", "VARCHAR(80)"),
+                ("political_proposals", "economic_analysis_json", "TEXT"),
+                ("political_proposals", "veracity_analysis_json", "TEXT"),
+                ("political_proposals", "evidence_sources_json", "TEXT"),
             ]:
                 try:
                     conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col} {ctype}"))
@@ -585,6 +592,53 @@ def seed_database_if_empty():
                     p.truth_score = t_vote
             db.commit()
 
+            # Dual Verification v2 & Programmatic Declaration Backfill (only runs for rows not yet enriched)
+            from app.ai.verification_engine import run_dual_verification_deterministic
+            from app.ai.programmatic_reformulator import build_programmatic_declaration_deterministic
+
+            backfilled_v2 = 0
+            for p in db.query(PoliticalProposal).all():
+                if not p.economic_analysis_json or not p.veracity_analysis_json or not p.programmatic_statement:
+                    dual = run_dual_verification_deterministic(
+                        partito=p.partito,
+                        macro_argomento=p.macro_argomento,
+                        sintesi=p.dichiarazione_sintesi,
+                        costo_stimato=p.costo_stimato,
+                        coperture_dichiarate=p.coperture_dichiarate,
+                        raw_text=p.raw_text or "",
+                        tipo_azione=p.tipo_azione or "",
+                    )
+                    prog = build_programmatic_declaration_deterministic(
+                        partito=p.partito,
+                        macro_argomento=p.macro_argomento,
+                        sintesi=p.dichiarazione_sintesi,
+                        tipo_azione=p.tipo_azione or "Dichiarazione programmatica",
+                        raw_text=p.raw_text or "",
+                        fonte_testata=p.fonte_testata,
+                        fonte_titolo=p.fonte_titolo,
+                    )
+                    econ = dual["economic_analysis"]
+                    ver = dual["veracity_analysis"]
+                    if not p.programmatic_statement:
+                        p.programmatic_statement = json.dumps(prog, ensure_ascii=False)
+                    if not p.economic_analysis_json:
+                        p.economic_analysis_json = json.dumps(econ, ensure_ascii=False)
+                        p.economic_feasibility_score = econ["fattibilita_economica_score"]
+                        p.economic_feasibility_verdict = econ["verdetto_fattibilita"]
+                    if not p.veracity_analysis_json:
+                        p.veracity_analysis_json = json.dumps(ver, ensure_ascii=False)
+                    if not p.evidence_sources_json and p.fonte_url:
+                        p.evidence_sources_json = json.dumps([{
+                            "title": p.fonte_titolo or p.dichiarazione_sintesi[:90],
+                            "source": p.fonte_testata or "Archivio Parlamentare",
+                            "url": p.fonte_url,
+                            "date": p.timestamp.strftime("%Y-%m-%d") if p.timestamp else "",
+                        }], ensure_ascii=False)
+                    backfilled_v2 += 1
+            if backfilled_v2 > 0:
+                db.commit()
+                print(f"[Database] Dual Verification v2 & Programmatic Declarations backfilled for {backfilled_v2} proposals.")
+
             # Recalculate and persist calibrated party truthfulness and coverage scores (exact party match)
             for party in db.query(PoliticalParty).all():
                 p_props = db.query(PoliticalProposal).filter(
@@ -836,6 +890,7 @@ app.include_router(ingestion_router)
 app.include_router(stats_router)
 app.include_router(audit_router)
 app.include_router(admin_router)
+app.include_router(polls_router)
 
 
 @app.get("/api/health")

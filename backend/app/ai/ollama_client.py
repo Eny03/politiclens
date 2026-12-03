@@ -9,11 +9,12 @@ class OllamaClient:
     def __init__(self, base_url: Optional[str] = None):
         self.base_url = (base_url or settings.OLLAMA_BASE_URL).rstrip("/")
         self._cached_available: Optional[bool] = None
+        self._cached_models: List[str] = []
         self._last_check_time: float = 0
         self._lock: Optional[asyncio.Lock] = None
         
     async def is_available(self) -> bool:
-        """Checks if local Ollama server is running and reachable (cached for 60s, thread-safe with asyncio.Lock)."""
+        """Checks if local Ollama server is running and caches installed models (60s TTL, thread-safe)."""
         now = time.time()
         if self._cached_available is not None and (now - self._last_check_time) < 60:
             return self._cached_available
@@ -22,7 +23,6 @@ class OllamaClient:
             self._lock = asyncio.Lock()
 
         async with self._lock:
-            # Double check inside lock to prevent redundant HTTP probes
             now = time.time()
             if self._cached_available is not None and (now - self._last_check_time) < 60:
                 return self._cached_available
@@ -30,24 +30,27 @@ class OllamaClient:
             try:
                 async with httpx.AsyncClient(timeout=0.6) as client:
                     res = await client.get(f"{self.base_url}/api/tags")
-                    self._cached_available = (res.status_code == 200)
+                    if res.status_code == 200:
+                        self._cached_available = True
+                        data = res.json()
+                        self._cached_models = [m["name"] for m in data.get("models", []) if isinstance(m, dict) and m.get("name")]
+                    else:
+                        self._cached_available = False
+                        self._cached_models = []
             except Exception:
                 self._cached_available = False
+                self._cached_models = []
 
             self._last_check_time = now
             return self._cached_available
 
-    async def list_models(self) -> List[str]:
-        """Returns list of installed local models in Ollama."""
-        try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                res = await client.get(f"{self.base_url}/api/tags")
-                if res.status_code == 200:
-                    data = res.json()
-                    return [m["name"] for m in data.get("models", [])]
-        except Exception:
-            pass
-        return []
+    async def list_models(self, force_refresh: bool = False) -> List[str]:
+        """Returns list of installed local models in Ollama (cached for 60s)."""
+        now = time.time()
+        if not force_refresh and self._cached_available is not None and (now - self._last_check_time) < 60:
+            return list(self._cached_models)
+        await self.is_available()
+        return list(self._cached_models)
 
     async def generate_chat(
         self,

@@ -1,36 +1,72 @@
+"""
+PoliticLens Precision RAG & Multi-Tool AI Chat Engine (v2.0).
+
+Capabilities:
+- 5 specialized AI operating modes:
+  1. `comparativo`: Balanced multi-party comparison & programmatic manifesto synthesis
+  2. `confronto_diretto`: Head-to-head symmetric party comparison
+  3. `fact_check`: Epistemic & empirical veracity audit (assumptions, theories, ISTAT/IPCC/Constitution)
+  4. `simulazione_impatto`: Economic coverage, funding sources & 4-axis real-world impact simulator
+  5. `sondaggi_trend`: National 12-institute Poll-of-Polls, House Effects, AI 30/60/90d forecasts & dynamic coalition sums
+- Hybrid BM25+ (Italian stemming + domain synonym graph) + 384d Dense Semantic Cosine + Reciprocal Rank Fusion (RRF)
+- Live Dual Verification tool for arbitrary "what-if" policy simulations inside chat
+- Optional Live Web Search augmentation (`enable_web_search=True`)
+- Context-aware follow-up suggestions & rich SSE telemetry
+"""
+
 import json
 import re
+import time
+import math
 import datetime
 import asyncio
 from typing import List, Dict, Any, Optional, Tuple, AsyncGenerator
 from sqlalchemy.orm import Session
 from app.config import settings
-from app.models import PoliticalProposal, PoliticalParty, InstitutionalBenchmark, InstitutionalBenchmark
+from app.models import PoliticalProposal, PoliticalParty, InstitutionalBenchmark
 from app.schemas import ChatQueryRequest, ChatQueryResponse, CitationItem
-from app.ai.embeddings import get_text_embedding, cosine_similarity
+from app.ai.embeddings import (
+    get_text_embedding,
+    cosine_similarity,
+    get_bm25_index,
+    reciprocal_rank_fusion,
+)
 from app.ai.llm_provider import llm_provider
 from app.ai.fact_checker import calculate_proposal_truthfulness_score
 from app.ai.fiscal_calculator import calculate_financial_coverage_percentage
+from app.ai.verification_engine import run_dual_verification_deterministic
 
 ITALIAN_MONTHS = {
     1: "Gennaio", 2: "Febbraio", 3: "Marzo", 4: "Aprile",
     5: "Maggio", 6: "Giugno", 7: "Luglio", 8: "Agosto",
-    9: "Settembre", 10: "Ottobre", 11: "Novembre", 12: "Dicembre"
+    9: "Settembre", 10: "Ottobre", 11: "Novembre", 12: "Dicembre",
 }
 
 MODE_INSTRUCTIONS = {
     "comparativo": (
-        "MODALITÀ COMPARATIVA: Offri una panoramica bilanciata delle posizioni di maggioranza, opposizione e centro "
-        "sul tema richiesto, evidenziando convergenze, differenze programmatiche e sostenibilità di bilancio."
+        "MODALITÀ COMPARATIVA MULTI-PARTITO: Offri una panoramica bilanciata delle dichiarazioni programmatiche di "
+        "maggioranza, opposizione e centro sul tema richiesto, mettendo a confronto obiettivi, coperture, impatto reale e veridicità."
     ),
     "confronto_diretto": (
-        "MODALITÀ TESTA A TESTA: Confronta in modo simmetrico e diretto i due partiti o schieramenti richiesti, "
-        "mettendo a fianco proposte, costi stimati, coperture dichiarate e status di fact-check."
+        "MODALITÀ TESTA A TESTA: Confronta in modo rigorosamente simmetrico i due o più partiti richiesti "
+        "su proposte programmatiche, costi stimati, da dove prendono i fondi, impatto reale, veridicità delle ipotesi e sondaggi."
     ),
     "fact_check": (
-        "MODALITÀ FACT-CHECK & BILANCIO: Concentrati in modo rigoroso su veridicità fattuale (ISTAT, Eurostat, IPCC), "
-        "stima dei costi, coperture dichiarate e rispetto dell'art. 81 Cost. e dei pareri UPB/MEF/Corte dei Conti."
-    )
+        "MODALITÀ VERIDICITÀ & FONDATEZZA TEORICA: Concentrati sulla veridicità empirica e teorica delle idee: "
+        "scomponi le ipotesi sottostanti, verifica se le teorie economiche/scientifiche/giuridiche sono confermate o smentite da "
+        "ISTAT, Eurostat, Banca d'Italia, INPS, IPCC, Terna e Corte Costituzionale."
+    ),
+    "simulazione_impatto": (
+        "MODALITÀ COPERTURE & IMPATTO SUL MONDO REALE: Analizza in profondità da dove arriverebbero i soldi "
+        "(classificazione Art. 81 Cost. / UPB, % PIL e % Manovra), simula gli effetti concreti sui 4 assi del mondo reale "
+        "(Conti Pubblici & Mercati, Famiglie & Lavoro, Imprese & Economia, Servizi/Ambiente/UE) ed esprimi un giudizio chiaro "
+        "se la proposta sia realisticamente fattibile o meno."
+    ),
+    "sondaggi_trend": (
+        "MODALITÀ SONDAGGI NAZIONALI & STIME AI: Analizza l'osservatorio nazionale Poll-of-Polls su 12 istituti certificati "
+        "(SWG, YouTrend, Ipsos, Demopolis, Euromedia, Tecnè, BiDiMedia, Ixè, Noto, EMG, Piepoli, Lab21), includendo IC 95%, "
+        "House Effects, variazioni 7g/30g, proiezioni AI Damped Holt a 30/60/90 giorni, soglia Rosatellum 3% e somme coalizioni."
+    ),
 }
 
 
@@ -39,25 +75,22 @@ def _build_rag_system_prompt(mode: Optional[str] = "comparativo") -> str:
     today = f"{now.day} {ITALIAN_MONTHS.get(now.month, str(now.month))} {now.year}"
     mode_key = (mode or "comparativo").strip().lower()
     mode_hint = MODE_INSTRUCTIONS.get(mode_key, MODE_INSTRUCTIONS["comparativo"])
-    return f"""Sei PoliticLens AI, la piattaforma di intelligence politica ed economico-finanziaria per l'Italia.
+    return f"""Sei PoliticLens AI v2, la piattaforma di intelligence politica, econometria pubblica e fact-checking scientifico per l'Italia.
 Data corrente: {today}. XIX Legislatura in corso (2022-2027).
-Rispondi con tono istituzionale, neutrale, autorevole ed enciclopedico.
+Rispondi con tono istituzionale, rigoroso, neutrale, chiaro ed enciclopedico.
 {mode_hint}
 Regole inderogabili:
-1. Neutralità algoritmica assoluta: tratta maggioranza, opposizione e centro con pari dignità e spazio.
-2. Concretezza finanziaria: cita sempre coperture dichiarate, stime di costo e vincoli di bilancio (MEF, ISTAT, UPB, Corte dei Conti, Art. 81 Costituzione).
-3. Fedeltà alle fonti: basati esclusivamente sui dati verificati dall'archivio PoliticLens forniti nel contesto; non inventare proposte o numeri non presenti nei dati.
-4. Continuità storica: se l'utente chiede evoluzioni o cita date (2022-{now.year}), illustra la traiettoria temporale degli atti e delle dichiarazioni.
-5. Formattazione: usa Markdown pulito (titoli ###, elenchi puntati, tabelle o sezioni chiare con emoji istituzionali 🏛️, 📊, 🔵, 🔴, ⚖️).
-6. Se l'utente pone una domanda di follow-up o fa riferimento alla conversazione precedente, mantieni coerenza contestuale."""
+1. Neutralità algoritmica assoluta: tratta maggioranza, opposizione e centro con pari dignità analitica.
+2. Doppia Verifica Separata: distingui SEMPRE chiaramente tra (A) Coperture economiche, provenienza fondi, impatto sul mondo reale e fattibilità realistica, e (B) Veridicità delle idee / fondatezza empirico-teorica delle ipotesi sottostanti.
+3. Precisione numerica e fedeltà alle fonti: usa esclusivamente i numeri reali presenti nel contesto (archivio proposte, dual verification, sondaggi 12 istituti, proiezioni AI, benchmark MEF/ISTAT/UPB ed eventuali notizie web verificate). Non inventare dati.
+4. Struttura ad alta leggibilità: usa Markdown pulito (titoli ###/####, tabelle comparative, callout > [!NOTE], elenchi chiari con cifre in backtick).
+5. Coerenza multi-turno: gestisci con precisione domande di follow-up riferite alla conversazione precedente."""
 
 
-# Module-level embedding cache: maps proposal.id -> (embedding_hash, List[float])
 _embedding_cache: Dict[int, Tuple[int, List[float]]] = {}
 
 
 def _get_embedding_cached(prop: PoliticalProposal) -> List[float]:
-    """Returns deserialized embedding for a proposal, auto-invalidating if DB embedding changed."""
     raw = prop.embedding or ""
     raw_sig = hash(raw)
     cached = _embedding_cache.get(prop.id)
@@ -72,6 +105,18 @@ def _get_embedding_cached(prop: PoliticalProposal) -> List[float]:
             pass
     _embedding_cache[prop.id] = (raw_sig, [])
     return []
+
+
+def _safe_json(raw: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
 
 
 PARTY_KEYWORDS = {
@@ -96,7 +141,17 @@ PARTY_KEYWORDS = {
     "Sud chiama Nord": ["sud chiama nord", "scn", "cateno de luca", "de luca cateno", "laura castelli"],
     "Pace Terra Dignità": ["pace terra dignità", "pace terra dignita", "ptd", "michele santoro", "santoro"],
     "Partito Socialista Italiano": ["partito socialista italiano", "partito socialista", "psi", "enzo maraio", "maraio"],
-    "Alternativa Popolare": ["alternativa popolare", "bandecchi", "stefano bandecchi", "paolo alli"]
+    "Alternativa Popolare": ["alternativa popolare", "bandecchi", "stefano bandecchi", "paolo alli"],
+}
+
+PARTY_NAME_TO_CODE = {
+    "Fratelli d'Italia": "FDI", "Partito Democratico": "PD", "Movimento 5 Stelle": "M5S",
+    "Lega - Salvini Premier": "LEGA", "Forza Italia": "FI", "Alleanza Verdi e Sinistra": "AVS",
+    "Azione": "AZ", "Italia Viva": "IV", "+Europa": "PIUEU", "Partito Liberal Democratico": "LIBDEM",
+    "Noi Moderati": "NM", "Futuro Nazionale": "FUTNAZ", "ORA!": "ORA",
+    "Democrazia Sovrana Popolare": "DSP", "Rifondazione Comunista": "PRC", "Potere al Popolo": "PAP",
+    "Radicali Italiani": "RAD", "Südtiroler Volkspartei": "SVP", "Sud chiama Nord": "SCN",
+    "Pace Terra Dignità": "PTD", "Partito Socialista Italiano": "PSI", "Alternativa Popolare": "AP",
 }
 
 TOPIC_KEYWORDS = {
@@ -110,7 +165,7 @@ TOPIC_KEYWORDS = {
     "Diritti Civili": ["cittadinanza", "ius scholae", "ius soli", "cannabis", "fine vita", "eutanasia", "matrimonio egualitario", "ddl zan", "gpa", "diritti civili", "carceri", "maternità surrogata"],
     "Immigrazione": ["immigrazione", "migranti", "sbarchi", "albania", "cpr", "blocco navale", "confini", "decreto flussi", "accoglienza", "bossi-fini", "rimpatri"],
     "Politica Estera": ["ucraina", "armi", "russia", "spese militari", "nato", "difesa", "piano mattei", "europa", "ue", "medio oriente", "israele", "palestina", "eurobond", "esteri", "politica estera"],
-    "Infrastrutture": ["ponte sullo stretto", "ponte di messina", "infrastrutture", "tav", "treni", "ferrovie", "rete idrica", "dissesto idrogeologico", "brennero", "trasporti", "piano casa"]
+    "Infrastrutture": ["ponte sullo stretto", "ponte di messina", "infrastrutture", "tav", "treni", "ferrovie", "rete idrica", "dissesto idrogeologico", "brennero", "trasporti", "piano casa"],
 }
 
 
@@ -124,7 +179,6 @@ def detect_entities_and_topics(query: str) -> Tuple[List[str], List[str]]:
                 matched_parties.append(party)
                 break
 
-    # Rank matched topics by total keyword hits (so "cuneo fiscale e flat tax" ranks Fisco above Lavoro)
     topic_hits: List[Tuple[int, str]] = []
     for topic, keys in TOPIC_KEYWORDS.items():
         hits = 0
@@ -140,12 +194,13 @@ def detect_entities_and_topics(query: str) -> Tuple[List[str], List[str]]:
     return matched_parties, matched_topics
 
 
-def _is_poll_query(q_low: str) -> bool:
-    """Returns True if the query is asking about electoral polls or coalition vote shares."""
+def _is_poll_query(q_low: str, mode: str = "") -> bool:
+    if mode == "sondaggi_trend":
+        return True
     return (
-        any(w in q_low for w in ["sondagg", "intenzion", "barometro", "elettorali"]) or
-        (any(w in q_low for w in ["voto", "voti", "somma", "totale", "quanto fanno", "quanto hanno", "chi è avanti", "chi vince", "differenziale", "distacco", "percentual"]) and
-         any(w in q_low for w in ["cdx", "csx", "coalizion", "centrodestra", "centrosinistra", "campo largo", "destra", "sinistra", "partiti", "sondagg"]))
+        any(w in q_low for w in ["sondagg", "intenzion", "barometro", "elettorali", "proiezion", "stime ai", "istituti demoscop", "house effect", "rosatellum", "soglia del 3", "soglia 3%"]) or
+        (any(w in q_low for w in ["voto", "voti", "somma", "totale", "quanto fanno", "quanto hanno", "chi è avanti", "chi vince", "differenziale", "distacco", "percentual", "insieme"]) and
+         any(w in q_low for w in ["cdx", "csx", "coalizion", "centrodestra", "centrosinistra", "campo largo", "destra", "sinistra", "partiti", "sondagg", "fdi", "pd", "m5s", "lega", "azione"]))
     )
 
 
@@ -157,36 +212,39 @@ def _is_coalition_stats_query(q_low: str) -> bool:
 
 
 def _is_ranking_query(q_low: str) -> bool:
-    """Returns True if the query asks for party rankings by truthfulness/coverage or a list of exaggerated/infeasible proposals."""
     asks_rank = any(w in q_low for w in [
         "classifica", "punteggio più alto", "più affidabil", "più veritier", "migliori copertur",
         "peggiori copertur", "chi è più affidabile", "chi ha più coperture", "ranking",
         "quali proposte", "elenca le proposte", "proposte inattuabil", "proposte esagerat",
-        "risultano inattuabil", "risultano esagerat", "meno affidabil"
+        "risultano inattuabil", "risultano esagerat", "meno affidabil",
     ])
     mentions_metric = any(w in q_low for w in [
-        "veridicit", "copertur", "affidabil", "fattibilit", "inattuabil", "esagerat", "puntegg", "score", "classifica"
+        "veridicit", "copertur", "affidabil", "fattibilit", "inattuabil", "esagerat", "puntegg", "score", "classifica",
     ])
     return asks_rank and mentions_metric
 
 
+def _is_what_if_simulation_query(q_low: str, mode: str) -> bool:
+    if mode == "simulazione_impatto":
+        return True
+    return any(w in q_low for w in [
+        "cosa succederebbe", "che impatto avrebbe", "come influenzerebbe", "da dove prenderebbe i soldi",
+        "da dove arriverebbero i soldi", "realisticamente fattibile", "simulazione", "impatto sul mondo",
+        "effetti sul pil", "effetti sull'economia", "ipotesi reali", "teorie reali", "su quali ipotesi",
+        "su quali teorie", "analizza questa idea", "verifica questa proposta",
+    ])
+
+
 def _resolve_followup_entities(req: ChatQueryRequest, matched_parties: List[str], matched_topics: List[str]) -> Tuple[List[str], List[str]]:
-    """
-    True multi-turn conversational memory for both deterministic and LLM modes:
-    If the current question omits party or topic (e.g. 'E invece il PD?', 'Quali coperture ha?', 'Quanto costa?'),
-    carries over the most recent topic or party from prior user turns in req.history.
-    """
-    if not req.history:
-        return matched_parties, matched_topics
-    if matched_parties and matched_topics:
+    if not req.history or (matched_parties and matched_topics):
         return matched_parties, matched_topics
 
     q_low = (req.question or "").lower().strip()
     is_followup = (
-        len(q_low.split()) <= 10 or
+        len(q_low.split()) <= 11 or
         any(q_low.startswith(pref) for pref in [
             "e ", "e invece", "e per", "e su", "quanto costa", "quali copertur", "approfondisci",
-            "confronta", "invece", "ma ", "perché", "come ", "cosa ne pensa"
+            "confronta", "invece", "ma ", "perché", "come ", "cosa ne pensa", "da dove", "è fattibile",
         ])
     )
     if not is_followup:
@@ -213,8 +271,7 @@ def _resolve_followup_entities(req: ChatQueryRequest, matched_parties: List[str]
     return matched_parties, matched_topics
 
 
-def _trim_history(history: Optional[List[Any]], max_chars: int = 3500) -> List[Dict[str, str]]:
-    """Trims conversational memory to respect LLM context token boundaries."""
+def _trim_history(history: Optional[List[Any]], max_chars: int = 4000) -> List[Dict[str, str]]:
     if not history:
         return []
     trimmed = []
@@ -224,20 +281,64 @@ def _trim_history(history: Optional[List[Any]], max_chars: int = 3500) -> List[D
         role = h.role if hasattr(h, "role") else (h.get("role", "user") if isinstance(h, dict) else "user")
         if not content:
             continue
-        # Skip boilerplate welcome messages from UI history
         if role == "assistant" and "Benvenuto su **PoliticLens AI" in content:
             continue
         if total_chars + len(content) > max_chars and trimmed:
             break
         trimmed.insert(0, {"role": role, "content": content})
         total_chars += len(content)
-        if len(trimmed) >= 8:
+        if len(trimmed) >= 10:
             break
     return trimmed
 
 
-async def _retrieve_and_prepare_context(req: ChatQueryRequest, db: Session):
+def _generate_contextual_followups(ctx: Dict[str, Any]) -> List[str]:
+    """Generates 3 high-value, context-aware follow-up prompts for instant 1-click exploration."""
+    parties = ctx.get("matched_parties") or []
+    topics = ctx.get("matched_topics") or []
+    mode = ctx.get("mode", "comparativo")
+
+    if ctx.get("is_poll_query"):
+        return [
+            "Quali partiti sono in bilico intorno alla soglia del 3% Rosatellum secondo le stime AI a 90 giorni?",
+            "Quanto fanno insieme PD + M5S + AVS + Azione + Italia Viva nei sondaggi attuali?",
+            "Come divergono gli istituti SWG, Ipsos, Tecnè e YouTrend sugli House Effects di FdI e PD?",
+        ]
+    if len(parties) >= 2:
+        p1, p2 = parties[0], parties[1]
+        t_str = f" su {topics[0]}" if topics else ""
+        return [
+            f"Da dove prenderebbero i soldi {p1} e {p2} per le loro proposte{t_str} e come impatterebbero sul PIL?",
+            f"Quale tra {p1} e {p2} si basa su ipotesi empiriche e teorie economiche più solide?",
+            f"Come stanno andando {p1} e {p2} negli ultimi sondaggi e quali sono le proiezioni AI a 90 giorni?",
+        ]
+    if topics:
+        t = topics[0]
+        return [
+            f"Qual è l'impatto sul mondo reale (conti pubblici, famiglie, imprese) delle principali proposte su {t}?",
+            f"Su quali ipotesi teoriche si basano le proposte dei partiti su {t} e quali sono smentite dai dati ISTAT/UPB?",
+            f"Confronta Fratelli d'Italia e Partito Democratico in modalità testa a testa su {t}.",
+        ]
+    if mode == "simulazione_impatto":
+        return [
+            "Quali proposte politiche attuali hanno il maggior rischio di deficit secondo l'Art. 81 Cost.?",
+            "Simula l'impatto sul mondo reale del ritorno al nucleare SMR vs 100% rinnovabili.",
+            "Quali partiti hanno la media più alta di affidabilità finanziaria e coperture certificate?",
+        ]
+    return [
+        "Quali sono gli ultimi sondaggi nazionali su 12 istituti e le proiezioni AI a 90 giorni?",
+        "Quali proposte politiche risultano esagerate o inattuabili secondo la doppia verifica AI?",
+        "Confronta coperture economiche e fondatezza teorica tra Flat Tax 15% e Salario Minimo 9€.",
+    ]
+
+
+async def _retrieve_and_prepare_context(req: ChatQueryRequest, db: Session) -> Dict[str, Any]:
     matched_parties, matched_topics = detect_entities_and_topics(req.question)
+    if req.filter_party and req.filter_party != "Tutti" and req.filter_party not in matched_parties:
+        matched_parties = [req.filter_party] + matched_parties
+    if req.filter_macro_argomento and req.filter_macro_argomento != "Tutti" and req.filter_macro_argomento not in matched_topics:
+        matched_topics = [req.filter_macro_argomento] + matched_topics
+
     matched_parties, matched_topics = _resolve_followup_entities(req, matched_parties, matched_topics)
     query_vec = await get_text_embedding(req.question)
 
@@ -248,18 +349,39 @@ async def _retrieve_and_prepare_context(req: ChatQueryRequest, db: Session):
     wants_evolution = any(w in q_low for w in [
         "cambiat", "evoluzione", "evoluta", "storia", "storico", "passat", "ieri", "prima", "tempo",
         "anni", "sviluppo", "precedent", "mutat", "archivio", "futur", "prossim", "sviluppi",
-        "aggiornat", "oggi", "nel tempo", "storica", "traiettoria", "presente"
+        "aggiornat", "oggi", "nel tempo", "storica", "traiettoria", "presente",
     ] + [str(y) for y in range(2022, now.year + 4)])
 
-    is_poll_q = _is_poll_query(q_low)
+    is_poll_q = _is_poll_query(q_low, mode)
     is_coal_stats_q = _is_coalition_stats_query(q_low)
     is_ranking_q = _is_ranking_query(q_low) and not is_coal_stats_q
+    is_what_if_q = _is_what_if_simulation_query(q_low, mode) and not is_poll_q and not is_coal_stats_q and not is_ranking_q
 
     all_parties = {p.name: p for p in db.query(PoliticalParty).all()}
     full_db_proposals = db.query(PoliticalProposal).all()
     all_benchmarks = db.query(InstitutionalBenchmark).all()
 
-    # For pure poll, coalition statistics, or global ranking queries, skip random proposal citations
+    # Optional Live Poll Analytics & AI Forecasts pull (for poll queries OR single/head-to-head party context)
+    poll_summary = None
+    poll_forecasts = None
+    poll_institutes = None
+    if is_poll_q:
+        from app.ingestion.poll_tracker import PollTrackerAgent
+        agent = PollTrackerAgent(db)
+        poll_summary = agent.compute_poll_of_polls(window_days=60)
+        poll_forecasts = agent.compute_ai_forecasts(days_history=90)
+        poll_institutes = agent.get_institutes_matrix()
+
+    # Optional Live Web Augmentation (when explicitly enabled by user)
+    web_articles: List[Dict[str, Any]] = []
+    if req.enable_web_search and settings.ENABLE_CHAT_WEB_SEARCH:
+        try:
+            from app.ingestion.universal_web_search import search_multi_source_web
+            web_q = f"{req.question} politica Italia"
+            web_articles = await asyncio.to_thread(search_multi_source_web, web_q, 4)
+        except Exception as we:
+            print(f"[RAG Engine] Live web search notice: {we}")
+
     if is_poll_q or is_coal_stats_q or is_ranking_q:
         return {
             "matched_parties": matched_parties,
@@ -268,79 +390,95 @@ async def _retrieve_and_prepare_context(req: ChatQueryRequest, db: Session):
             "is_poll_query": is_poll_q,
             "is_coalition_stats_query": is_coal_stats_q,
             "is_ranking_query": is_ranking_q,
+            "is_what_if_query": False,
             "mode": mode,
             "top_candidates": [],
             "citations": [],
             "all_parties": all_parties,
             "all_proposals": full_db_proposals,
             "all_benchmarks": all_benchmarks,
-            "q_low": q_low
+            "poll_summary": poll_summary,
+            "poll_forecasts": poll_forecasts,
+            "poll_institutes": poll_institutes,
+            "web_articles": web_articles,
+            "live_simulation": None,
+            "q_low": q_low,
         }
 
     # Narrow candidate pool when explicit API filters are provided
     candidate_proposals = full_db_proposals
-    if req.filter_party:
+    if req.filter_party and req.filter_party != "Tutti":
         candidate_proposals = [p for p in candidate_proposals if req.filter_party.lower() in p.partito.lower()]
-    if req.filter_macro_argomento:
+    if req.filter_macro_argomento and req.filter_macro_argomento != "Tutti":
         candidate_proposals = [p for p in candidate_proposals if req.filter_macro_argomento.lower() in p.macro_argomento.lower()]
 
-    q_words = [w for w in re.findall(r"[a-zA-ZÀ-ÿ0-9]+", q_low) if len(w) > 2]
+    # === HYBRID RETRIEVAL: BM25+ (with Italian stemming & synonyms) + 384d Dense Semantic + RRF ===
+    bm25_idx = get_bm25_index()
+    bm25_docs = [
+        (
+            p.id,
+            f"{p.partito} {p.macro_argomento} {p.dichiarazione_sintesi} "
+            f"{p.coperture_dichiarate or ''} {p.fact_check_motivazione or ''} "
+            f"{(p.programmatic_statement or '')[:260]}",
+        )
+        for p in full_db_proposals
+    ]
+    bm25_idx.build(bm25_docs)
+    bm25_scores = bm25_idx.score_query(req.question)
 
-    scored_proposals: List[Tuple[float, PoliticalProposal]] = []
+    dense_list: List[Tuple[int, float]] = []
+    bm25_list: List[Tuple[int, float]] = []
+    prop_by_id: Dict[int, PoliticalProposal] = {}
     for prop in candidate_proposals:
-        score = 0.0
-        p_text = f"{prop.partito} {prop.macro_argomento} {prop.dichiarazione_sintesi} {prop.coperture_dichiarate or ''}".lower()
-
-        # 1. Party Match Boost
-        party_matched = bool(matched_parties and prop.partito in matched_parties)
-        if party_matched:
-            score += 5.0
-        elif req.filter_party and req.filter_party.lower() in prop.partito.lower():
-            score += 4.5
-
-        # 2. Topic Match Boost (weighted higher for primary detected topic)
-        topic_matched = bool(matched_topics and prop.macro_argomento in matched_topics)
-        if topic_matched:
-            if prop.macro_argomento == matched_topics[0]:
-                score += 5.0
-            else:
-                score += 3.5
-        elif req.filter_macro_argomento and req.filter_macro_argomento.lower() in prop.macro_argomento.lower():
-            score += 3.5
-
-        # Joint Party + Topic Synergy Boost
-        if party_matched and topic_matched:
-            score += 4.5
-
-        # 3. Lexical Keyword Overlap (rewarding specific policy terms in synthesis)
-        synth_low = (prop.dichiarazione_sintesi or "").lower()
-        synth_matches = sum(1 for w in q_words if w in synth_low)
-        meta_matches = sum(1 for w in q_words if w in p_text)
-        score += synth_matches * 2.2 + max(0, meta_matches - synth_matches) * 0.6
-
-        # 4. Semantic Embedding Cosine Similarity (unified 384-dim space)
+        prop_by_id[prop.id] = prop
+        b_sc = bm25_scores.get(prop.id, 0.0)
+        if b_sc > 0:
+            bm25_list.append((prop.id, b_sc))
         emb = _get_embedding_cached(prop)
         if emb:
             try:
                 sim = cosine_similarity(query_vec, emb)
                 if sim > 0:
-                    score += sim * 4.0
+                    dense_list.append((prop.id, sim))
             except Exception:
                 pass
 
-        # 5. Fact-Check Mode Boost (prioritize proposals with explicit audit findings or quantified costs)
-        if mode == "fact_check":
-            if prop.fact_check_status in ("Esagerato", "Inattuabile", "Fake / Infondato", "Verificato"):
-                score += 1.5
-            if prop.costo_stimato and "non quantificat" not in prop.costo_stimato.lower():
-                score += 0.8
+    rrf_scores = reciprocal_rank_fusion([bm25_list, dense_list], weights=[1.35, 1.0], k=45)
 
-        # 6. Temporal Scoring & Historical Weighting
+    # Multi-signal Reranker combining RRF + Entity/Topic Synergy + Mode + Temporal Precision
+    scored_proposals: List[Tuple[float, PoliticalProposal]] = []
+    for prop in candidate_proposals:
+        score = rrf_scores.get(prop.id, 0.0) * 140.0  # Scale RRF (~0.01-0.05 -> 1.4-7.0)
+        b_raw = bm25_scores.get(prop.id, 0.0)
+        if b_raw > 0:
+            score += min(4.5, b_raw * 0.35)
+
+        party_matched = bool(matched_parties and prop.partito in matched_parties)
+        if party_matched:
+            score += 5.5
+        elif req.filter_party and req.filter_party != "Tutti" and req.filter_party.lower() in prop.partito.lower():
+            score += 4.5
+
+        topic_matched = bool(matched_topics and prop.macro_argomento in matched_topics)
+        if topic_matched:
+            score += 5.0 if prop.macro_argomento == matched_topics[0] else 3.5
+        elif req.filter_macro_argomento and req.filter_macro_argomento != "Tutti" and req.filter_macro_argomento.lower() in prop.macro_argomento.lower():
+            score += 3.5
+
+        if party_matched and topic_matched:
+            score += 5.0
+
+        if mode in ("fact_check", "simulazione_impatto"):
+            if prop.fact_check_status in ("Esagerato", "Inattuabile", "Fake / Infondato", "Verificato"):
+                score += 1.6
+            if prop.costo_stimato and "non quantificat" not in prop.costo_stimato.lower():
+                score += 0.9
+
         if prop.timestamp:
             p_year = str(prop.timestamp.year)
             if years_in_query:
                 if p_year in years_in_query:
-                    score += 3.0
+                    score += 3.2
             elif wants_evolution:
                 score += 1.0
             else:
@@ -356,67 +494,57 @@ async def _retrieve_and_prepare_context(req: ChatQueryRequest, db: Session):
 
     scored_proposals.sort(key=lambda x: x[0], reverse=True)
 
-    # Intelligent Mode-Aware & Pluralistic Candidate Selection
+    # Pluralistic & Mode-Aware Candidate Selection (up to 8 best docs)
     top_candidates: List[PoliticalProposal] = []
-
     if len(matched_parties) >= 2:
-        # Head-to-head: strictly prioritize balanced proposals from the requested parties!
-        per_party_limit = max(2, 6 // len(matched_parties))
+        per_party_limit = max(2, 8 // len(matched_parties))
         for mp in matched_parties[:3]:
             p_scored = [(s, p) for s, p in scored_proposals if p.partito == mp]
             if matched_topics:
-                # Prefer proposals matching the requested topics first
-                in_topic = [p for s, p in p_scored if p.macro_argomento in matched_topics]
-                out_topic = [p for s, p in p_scored if p.macro_argomento not in matched_topics]
-                chosen = (in_topic + out_topic)[:per_party_limit]
+                in_t = [p for _, p in p_scored if p.macro_argomento in matched_topics]
+                out_t = [p for _, p in p_scored if p.macro_argomento not in matched_topics]
+                chosen = (in_t + out_t)[:per_party_limit]
             else:
-                chosen = [p for s, p in p_scored[:per_party_limit]]
+                chosen = [p for _, p in p_scored[:per_party_limit]]
             for p in chosen:
                 if p not in top_candidates:
                     top_candidates.append(p)
     elif len(matched_parties) == 1:
         target_party = matched_parties[0]
         party_scored = [(s, p) for s, p in scored_proposals if p.partito == target_party]
-
         if matched_topics:
-            # User asked about a specific party AND topic(s): select matching topic proposals first
-            party_in_topic = [p for s, p in party_scored if p.macro_argomento in matched_topics]
+            party_in_topic = [p for _, p in party_scored if p.macro_argomento in matched_topics]
             if wants_evolution and len(party_in_topic) > 1:
                 by_year = {}
                 for p in party_in_topic:
                     yr = p.timestamp.year if p.timestamp else 2025
-                    if yr not in by_year:
-                        by_year[yr] = p
+                    by_year.setdefault(yr, p)
                 top_candidates.extend(list(by_year.values())[:4])
             else:
                 top_candidates.extend(party_in_topic[:4])
-
-            # Add up to 2 comparison proposals from other parties on the SAME topic for neutrality
             seen_other = {target_party}
-            for s, p in scored_proposals:
+            for _, p in scored_proposals:
                 if p.partito not in seen_other and p.macro_argomento in matched_topics and p not in top_candidates:
                     top_candidates.append(p)
                     seen_other.add(p.partito)
-                    if len(top_candidates) >= 6:
+                    if len(top_candidates) >= 7:
                         break
         else:
             if wants_evolution and len(party_scored) > 1:
                 by_year = {}
-                for s, p in party_scored:
+                for _, p in party_scored:
                     yr = p.timestamp.year if p.timestamp else 2025
-                    if yr not in by_year:
-                        by_year[yr] = p
-                top_candidates = list(by_year.values())[:5]
+                    by_year.setdefault(yr, p)
+                top_candidates = list(by_year.values())[:6]
             else:
-                top_candidates = [p for s, p in party_scored[:5]]
+                top_candidates = [p for _, p in party_scored[:6]]
     else:
-        # General / thematic / fact-check query: pluralistic top matches (1 per party first)
         seen_parties = set()
         for s, p in scored_proposals:
             if s > 2.0 and p.partito not in seen_parties:
                 top_candidates.append(p)
                 seen_parties.add(p.partito)
-                if len(top_candidates) >= 6:
+                if len(top_candidates) >= 7:
                     break
         if len(top_candidates) < 4:
             for s, p in scored_proposals:
@@ -425,34 +553,201 @@ async def _retrieve_and_prepare_context(req: ChatQueryRequest, db: Session):
                     if len(top_candidates) >= 6:
                         break
 
+    # Live Dual Verification What-If Simulation when user tests a specific scenario / asks about world impact or assumptions
+    live_simulation = None
+    if is_what_if_q or (mode in ("simulazione_impatto", "fact_check") and len(req.question.strip()) >= 20):
+        sim_party = matched_parties[0] if matched_parties else (top_candidates[0].partito if top_candidates else "Scenario in Analisi")
+        sim_topic = matched_topics[0] if matched_topics else (top_candidates[0].macro_argomento if top_candidates else "Fisco")
+        sim_cost = top_candidates[0].costo_stimato if top_candidates else None
+        sim_cov = top_candidates[0].coperture_dichiarate if top_candidates else None
+        live_simulation = run_dual_verification_deterministic(
+            partito=sim_party,
+            macro_argomento=sim_topic,
+            sintesi=req.question if len(req.question) >= 30 and not top_candidates else (
+                f"{req.question} — {top_candidates[0].dichiarazione_sintesi}" if top_candidates else req.question
+            ),
+            costo_stimato=sim_cost,
+            coperture_dichiarate=sim_cov,
+            raw_text=req.question,
+        )
+
     citations: List[CitationItem] = []
     for p in top_candidates:
-        citations.append(CitationItem(
-            partito=p.partito,
-            macro_argomento=p.macro_argomento,
-            sintesi=p.dichiarazione_sintesi,
-            fonte_titolo=p.fonte_titolo,
-            fonte_testata=p.fonte_testata,
-            fonte_url=p.fonte_url or "",
-            timestamp=p.timestamp.strftime("%d/%m/%Y") if p.timestamp else "Recente",
-            fact_check_status=p.fact_check_status
-        ))
+        citations.append(
+            CitationItem(
+                partito=p.partito,
+                macro_argomento=p.macro_argomento,
+                sintesi=p.dichiarazione_sintesi,
+                fonte_titolo=p.fonte_titolo,
+                fonte_testata=p.fonte_testata,
+                fonte_url=p.fonte_url or "",
+                timestamp=p.timestamp.strftime("%d/%m/%Y") if p.timestamp else "Recente",
+                fact_check_status=p.fact_check_status,
+                truth_score=p.truth_score,
+                economic_feasibility_score=getattr(p, "economic_feasibility_score", None),
+                economic_feasibility_verdict=getattr(p, "economic_feasibility_verdict", None),
+            )
+        )
+    # Append live web articles as citations if web search was enabled
+    for art in web_articles[:3]:
+        citations.append(
+            CitationItem(
+                partito=(art.get("detected_parties") or ["Web Live"])[0],
+                macro_argomento=(art.get("detected_topics") or ["Attualità"])[0],
+                sintesi=art.get("title", "")[:140],
+                fonte_titolo=art.get("title"),
+                fonte_testata=f"🌐 {art.get('source_name', 'Web Live')}",
+                fonte_url=art.get("url", ""),
+                timestamp=art["published_at"].strftime("%d/%m/%Y") if art.get("published_at") else "Live",
+                fact_check_status="Fonte Web Live",
+            )
+        )
 
     return {
         "matched_parties": matched_parties,
         "matched_topics": matched_topics,
         "wants_evolution": wants_evolution,
-        "is_poll_query": is_poll_q,
-        "is_coalition_stats_query": is_coal_stats_q,
+        "is_poll_query": False,
+        "is_coalition_stats_query": False,
         "is_ranking_query": False,
+        "is_what_if_query": is_what_if_q,
         "mode": mode,
         "top_candidates": top_candidates,
         "citations": citations,
         "all_parties": all_parties,
         "all_proposals": full_db_proposals,
         "all_benchmarks": all_benchmarks,
-        "q_low": q_low
+        "poll_summary": poll_summary,
+        "poll_forecasts": poll_forecasts,
+        "poll_institutes": poll_institutes,
+        "web_articles": web_articles,
+        "live_simulation": live_simulation,
+        "q_low": q_low,
     }
+
+
+def _render_poll_intelligence_synthesis(ctx: Dict[str, Any], question: str) -> str:
+    summary = ctx.get("poll_summary") or {}
+    forecasts = ctx.get("poll_forecasts") or {}
+    institutes_data = ctx.get("poll_institutes") or {}
+    matched_parties = ctx.get("matched_parties") or []
+    q_low = ctx.get("q_low", "")
+
+    parties_list = summary.get("parties") or []
+    by_code = {p["party_code"]: p for p in parties_list}
+    f_by_code = {f["party_code"]: f for f in (forecasts.get("party_forecasts") or [])}
+
+    lines = [
+        f"### 📊 Osservatorio Sondaggi Nazionali & Stime AI ({summary.get('active_institutes_count', 12)} Istituti Certificati)\n",
+        f"Elaborazione **Poll-of-Polls** su **{summary.get('total_observations', 0)} rilevazioni** "
+        f"(emivita 14 giorni, pesatura campionaria `√N/1000` e debiasing Bayesiano degli *House Effects* • aggiornamento: `{summary.get('latest_poll_date', 'Live')}`).\n",
+    ]
+
+    # Dynamic Custom Coalition Calculation when user asks sum of 2+ specific parties!
+    if len(matched_parties) >= 2 and any(w in q_low for w in ["insieme", "somma", "totale", "quanto fanno", "alleanza", "coalizion", "+"]):
+        sel_codes = [PARTY_NAME_TO_CODE[p] for p in matched_parties if p in PARTY_NAME_TO_CODE and PARTY_NAME_TO_CODE[p] in by_code]
+        if len(sel_codes) >= 2:
+            tot_now = round(sum(by_code[c]["percentage"] for c in sel_codes), 1)
+            tot_ci = round(math.sqrt(sum(by_code[c]["margin_of_error"] ** 2 for c in sel_codes)), 1)
+            tot_f90 = round(sum(f_by_code[c]["forecast_90d"] for c in sel_codes if c in f_by_code), 1)
+            tot_d30 = round(sum(by_code[c]["delta_30d"] for c in sel_codes), 1)
+            breakdown = " + ".join(f"**{by_code[c]['party_name']}** (`{by_code[c]['percentage']}%`)" for c in sel_codes)
+            lines.append(
+                f"> [!IMPORTANT] **Simulazione Coalizione Richiesta:** {breakdown} = **{tot_now}%** "
+                f"(IC 95%: `{max(0.0, round(tot_now - tot_ci, 1))}% – {min(100.0, round(tot_now + tot_ci, 1))}%`, "
+                f"variazione 30g: `{tot_d30:+.1f} pp`, **stima AI a 90 giorni: {tot_f90}%**).\n"
+            )
+
+    # Coalition Summary Table
+    coals = summary.get("coalitions") or []
+    coal_f_map = {cf["name"]: cf for cf in (forecasts.get("coalition_forecasts") or [])}
+    if coals:
+        lines.append("#### 🏛️ Consensi & Proiezioni AI per Area Politica")
+        lines.append("| Coalizione / Area | Consenso Attuale | IC 95% | Var. 30g | Stima AI +90g |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: |")
+        for c in coals:
+            cf = coal_f_map.get(c["name"])
+            f90_str = f"**{cf['forecast_90d']}%** ({cf['delta_90d']:+.1f})" if cf else "N/D"
+            lines.append(
+                f"| **{c['name']}** | **{c['percentage']}%** | `{c['ci_low']}–{c['ci_high']}%` | `{c['trend_30d']}` | {f90_str} |"
+            )
+        lines.append("")
+
+    # Top Parties + AI 30/90d Forecasts Table
+    target_parties = parties_list[:10]
+    if matched_parties:
+        mp_codes = {PARTY_NAME_TO_CODE.get(p) for p in matched_parties}
+        extra = [p for p in parties_list if p["party_code"] in mp_codes and p not in target_parties]
+        target_parties = extra + target_parties[:8]
+
+    lines.append("#### 📈 Principali Partiti: Poll-of-Polls, Margine d'Errore & Stime AI (Damped Holt)")
+    lines.append("| Partito | Media AI | IC 95% | Var. 30g | Stima +30g | Stima +90g | Trend AI | Soglia 3% |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :--- | :--- |")
+    for p in target_parties:
+        fc = f_by_code.get(p["party_code"], {})
+        lines.append(
+            f"| **{p['party_name']}** | **{p['percentage']}%** | `{p['ci_low']}–{p['ci_high']}%` | `{p['trend_30d']}` | "
+            f"`{fc.get('forecast_30d', p['percentage'])}%` | **{fc.get('forecast_90d', p['percentage'])}%** | "
+            f"{fc.get('momentum_label', 'Stabile')} | {p['rosatellum_status']} |"
+        )
+    lines.append("")
+
+    # Institute comparison snippet if requested
+    if any(w in q_low for w in ["istitut", "house effect", "swg", "ipsos", "youtrend", "tecn", "euromedia", "demopolis"]):
+        inst_list = (institutes_data.get("institutes") or [])[:8]
+        if inst_list:
+            lines.append("#### 🔬 Confronto Istituti Demoscopici & House Effects (Top 8)")
+            lines.append("| Istituto (Committente) | Grado | Campione | FdI | PD | M5S | FI | Lega | House Effect FdI/PD |")
+            lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+            for inst in inst_list:
+                lv = inst.get("latest_values") or {}
+                he = inst.get("house_effects") or {}
+                he_str = f"`{he.get('FDI', 0):+.2f}` / `{he.get('PD', 0):+.2f}`"
+                lines.append(
+                    f"| **{inst['name']}** ({inst.get('commissioner', '')}) | `{inst['reliability_grade']}` | N={inst['sample_size']} | "
+                    f"{lv.get('FDI', '-')}% | {lv.get('PD', '-')}% | {lv.get('M5S', '-')}% | {lv.get('FI', '-')}% | {lv.get('LEGA', '-')}% | {he_str} |"
+                )
+            lines.append("")
+
+    if forecasts.get("ai_briefing"):
+        lines.append(f"> [!NOTE] **Analisi & Briefing AI:** {forecasts['ai_briefing']}")
+
+    return "\n".join(lines)
+
+
+def _render_dual_verification_block(dual: Dict[str, Any], heading: str) -> List[str]:
+    econ = dual["economic_analysis"]
+    ver = dual["veracity_analysis"]
+    wi = econ.get("impatto_mondo_reale") or {}
+    dims = ver.get("dimensioni_epistemiche") or {}
+
+    lines = [
+        f"### {heading}\n",
+        "#### 💰 Verifica 1 — Coperture Economiche, Impatto sul Mondo Reale & Fattibilità Realistica",
+        f"- **Verdetto Fattibilità Realistica:** **{econ['verdetto_fattibilita']}** (Score: `{econ['fattibilita_economica_score']}/100` • Copertura finanziaria: `{econ['copertura_percentuale']}%`)",
+        f"- **Costo Stimato:** `{econ['costo_stimato']}`"
+        + (f" *(incidenza: `{econ['impatto_pil_pct']}% PIL` • `{econ['impatto_manovra_pct']}% di una Manovra ordinaria` • impatto deficit stimato: `+{econ['impatto_deficit_pil_punti']} pp PIL`)*" if econ.get("costo_numerico_mld", 0) > 0 else ""),
+        f"- **Da dove arriverebbero i soldi ({econ['classificazione_copertura']}):** {econ['da_dove_arrivano_i_soldi']}",
+        "- **Come influenzerebbe il mondo reale:**",
+        f"  - *Conti Pubblici & Mercati (Debito/Spread/UE):* {wi.get('conti_pubblici_mercati', '')}",
+        f"  - *Famiglie & Lavoro:* {wi.get('famiglie_lavoro', '')}",
+        f"  - *Imprese & Competitività:* {wi.get('imprese_economia', '')}",
+        f"  - *Servizi, Società & Contesto Internazionale:* {wi.get('servizi_societa_mondo', '')}\n",
+        "#### 🧪 Verifica 2 — Veridicità delle Idee & Fondatezza delle Ipotesi/Teorie Reali",
+        f"- **Esito Veridicità:** **{ver['status']} ({int(ver['truth_score'])}%)** — *{ver['fondatezza_teorica_label']}*",
+        f"- **Profilo Epistemico:** Evidenza Empirica `{dims.get('evidenza_empirica', 70)}/100` • Solidità Teorica `{dims.get('solidita_teoria', 70)}/100` • Coerenza Giuridica `{dims.get('coerenza_giuridica', 75)}/100` • Realismo Operativo `{dims.get('realismo_operativo', 70)}/100`",
+    ]
+    assumps = ver.get("ipotesi_sottostanti") or []
+    if assumps:
+        lines.append("- **Ipotesi e teorie sottostanti verificate:**")
+        for a in assumps:
+            lines.append(f"  - **{a['ipotesi']}** -> `{a['valutazione']}`: {a['spiegazione']}")
+    if ver.get("evidenze_a_supporto"):
+        lines.append(f"- **Evidenze reali a supporto:** {'; '.join(ver['evidenze_a_supporto'][:2])}")
+    if ver.get("evidenze_critiche"):
+        lines.append(f"- **Limiti empirici & criticità rilevate:** {'; '.join(ver['evidenze_critiche'][:2])}")
+    lines.append("")
+    return lines
 
 
 def _build_deterministic_synthesis(ctx: Dict[str, Any], question: str) -> str:
@@ -466,105 +761,31 @@ def _build_deterministic_synthesis(ctx: Dict[str, Any], question: str) -> str:
     mode = ctx.get("mode", "comparativo")
     now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
-    # 1. Direct Electoral Polls & Coalition Sum Analysis
-    if ctx.get("is_poll_query") or _is_poll_query(q_low):
-        def get_p_poll(code_or_name: str, default: float = 0.0) -> float:
-            key = code_or_name.lower()
-            for p_name, p_obj in all_parties.items():
-                if (p_obj.code or "").lower() == key or p_name.lower() == key:
-                    return float(p_obj.poll_percentage) if p_obj.poll_percentage is not None else default
-            for p_name, p_obj in all_parties.items():
-                if key in p_name.lower():
-                    return float(p_obj.poll_percentage) if p_obj.poll_percentage is not None else default
-            return default
+    # 1. Precision National Polls, Custom Coalition Sums & AI Forecasts
+    if ctx.get("is_poll_query"):
+        return _render_poll_intelligence_synthesis(ctx, question)
 
-        fdi = get_p_poll("FDI", 27.5)
-        fi = get_p_poll("FI", 7.3)
-        lega = get_p_poll("LEGA", 5.9)
-        nm = get_p_poll("NM", 1.1)
-        cdx_sum = round(fdi + fi + lega + nm, 1)
-
-        futnaz = get_p_poll("FUTNAZ", 6.6)
-
-        pd = get_p_poll("PD", 20.4)
-        avs = get_p_poll("AVS", 6.2)
-        piueu = get_p_poll("PIUEU", 1.4)
-        psi = get_p_poll("PSI", 0.3)
-        csx_sum = round(pd + avs + piueu + psi, 1)
-
-        m5s = get_p_poll("M5S", 13.1)
-        cl_sum = round(csx_sum + m5s, 1)
-
-        az = get_p_poll("AZ", 3.1)
-        iv = get_p_poll("IV", 2.3)
-        libdem = get_p_poll("LIBDEM", 1.2)
-        centro_sum = round(az + iv + libdem, 1)
-
-        altre_sum = round(max(0.0, 100.0 - cdx_sum - futnaz - cl_sum - centro_sum), 1)
-        scn = get_p_poll("SCN", 1.0)
-        ptd = get_p_poll("PTD", 0.6)
-
-        diff_cdx_csx = round(cdx_sum - csx_sum, 1)
-        diff_cdx_cl = round(cdx_sum - cl_sum, 1)
-        if diff_cdx_csx > 0:
-            cdx_csx_text = f"Il Centrodestra di governo precede il Centrosinistra tradizionale di **+{diff_cdx_csx} punti percentuali**."
-        elif diff_cdx_csx < 0:
-            cdx_csx_text = f"Il Centrosinistra tradizionale precede il Centrodestra di governo di **+{abs(diff_cdx_csx)} punti percentuali**."
-        else:
-            cdx_csx_text = "Centrodestra di governo e Centrosinistra tradizionale risultano in perfetta parità."
-
-        if diff_cdx_cl > 0:
-            cdx_cl_text = f"il Centrodestra di governo mantiene un margine di **+{diff_cdx_cl} punti percentuali** sul Campo Largo ({cl_sum}%)."
-        elif diff_cdx_cl < 0:
-            cdx_cl_text = f"il Campo Largo ({cl_sum}%) supera il Centrodestra di governo ({cdx_sum}%) di **+{abs(diff_cdx_cl)} punti percentuali**."
-        else:
-            cdx_cl_text = f"Centrodestra di governo e Campo Largo risultano in perfetta parità al **{cdx_sum}%**."
-
-        poll_lines = [
-            "### 📊 Rilevazione Sondaggi & Media Multi-Istituto delle Coalizioni\n",
-            "In base alla media ponderata calcolata su 6 istituti demoscopici nazionali (SWG Tg La7, Supermedia YouTrend/AGI, Ipsos, Tecnè, BiDiMedia, Noto), ecco il quadro dei consensi elettorali registrato nel database PoliticLens:\n",
-            "| Coalizione / Area Politica | 📈 Consenso Totale | Composizione e Singoli Partiti |",
-            "| :--- | :---: | :--- |",
-            f"| 🔵 **Centrodestra Parlamentare (CDX - Maggioranza)** | **{cdx_sum}%** | Fratelli d'Italia (**{fdi}%**), Forza Italia (**{fi}%**), Lega (**{lega}%**), Noi Moderati (**{nm}%**) |",
-            f"| 🦅 **Destra Sovranista / Identitaria (FN)** | **{futnaz}%** | Futuro Nazionale (**{futnaz}%**) |",
-            f"| 🔴 **Centrosinistra Tradizionale (CSX)** | **{csx_sum}%** | Partito Democratico (**{pd}%**), Alleanza Verdi e Sinistra (**{avs}%**), +Europa (**{piueu}%**), PSI (**{psi}%**) |",
-            f"| 🟣 **Campo Largo Progressista (CSX + M5S)** | **{cl_sum}%** | Centrosinistra ({csx_sum}%) + Movimento 5 Stelle (**{m5s}%**) |",
-            f"| 🟡 **Centro / Polo Liberaldemocratico** | **{centro_sum}%** | Azione (**{az}%**), Italia Viva (**{iv}%**), PLD (**{libdem}%**) |",
-            f"| ⚪ **Altre Liste e Autonomie** | **{altre_sum}%** | Sud chiama Nord (**{scn}%**), Pace Terra Dignità (**{ptd}%**), DSP, PRC, PaP, SVP, Radicali, ORA!, AP |\n",
-            "#### 🔍 Sintesi del Calcolo Matematico:",
-            f"1. **Somma Centrodestra di governo (CDX)**: **{cdx_sum}%** (`{fdi}% + {fi}% + {lega}% + {nm}%`). Includendo Futuro Nazionale ({futnaz}%), l'intera area di destra raggiunge il **{round(cdx_sum + futnaz, 1)}%**.",
-            f"2. **Somma Centrosinistra (CSX)**: **{csx_sum}%** (`{pd}% + {avs}% + {piueu}% + {psi}%`).",
-            f"3. **Differenziale CDX vs CSX**: {cdx_csx_text}",
-            f"4. **Confronto con il Campo Largo**: Includendo il Movimento 5 Stelle ({m5s}%), {cdx_cl_text}",
-            "\n*Fonte: Aggregazione multi-istituto PoliticLens su 6 istituti certificati (SWG, Supermedia YouTrend/AGI, Ipsos, Tecnè, BiDiMedia, Noto).*"
-        ]
-        return "\n".join(poll_lines)
-
-    # 2. Coalition Truthfulness & Coverage Statistics (aligned 100% with /api/stats/overview)
-    if ctx.get("is_coalition_stats_query") or _is_coalition_stats_query(q_low):
+    # 2. Coalition Truthfulness & Coverage Statistics
+    if ctx.get("is_coalition_stats_query"):
         cdx_parties = ["Fratelli d'Italia", "Lega - Salvini Premier", "Forza Italia", "Noi Moderati"]
         cl_parties = ["Partito Democratico", "Movimento 5 Stelle", "Alleanza Verdi e Sinistra", "+Europa", "Partito Socialista Italiano"]
         centro_parties = ["Azione", "Italia Viva", "Partito Liberal Democratico", "ORA!", "Alternativa Popolare"]
         altre_parties = ["Futuro Nazionale", "Sud chiama Nord", "Pace Terra Dignità", "Democrazia Sovrana Popolare", "Rifondazione Comunista", "Potere al Popolo", "Radicali Italiani", "Südtiroler Volkspartei"]
 
-        props_by_party_id: Dict[int, List[PoliticalProposal]] = {}
-        props_by_party_name: Dict[str, List[PoliticalProposal]] = {}
+        props_by_pid: Dict[int, List[PoliticalProposal]] = {}
+        props_by_name: Dict[str, List[PoliticalProposal]] = {}
         for pr in all_proposals:
             if pr.party_id is not None:
-                props_by_party_id.setdefault(pr.party_id, []).append(pr)
-            props_by_party_name.setdefault(pr.partito, []).append(pr)
+                props_by_pid.setdefault(pr.party_id, []).append(pr)
+            props_by_name.setdefault(pr.partito, []).append(pr)
 
         p_stats = {}
         for p_name, p_obj in all_parties.items():
-            props = props_by_party_id.get(p_obj.id) or props_by_party_name.get(p_name, [])
+            props = props_by_pid.get(p_obj.id) or props_by_name.get(p_name, [])
             p_total = len(props)
             if p_total > 0:
-                p_truth = round(
-                    sum(calculate_proposal_truthfulness_score(pr.fact_check_status, pr.truth_score) for pr in props) / p_total, 1
-                )
-                p_cov = round(
-                    sum(calculate_financial_coverage_percentage(pr.costo_stimato, pr.coperture_dichiarate, pr.dichiarazione_sintesi) for pr in props) / p_total, 1
-                )
+                p_truth = round(sum(calculate_proposal_truthfulness_score(pr.fact_check_status, pr.truth_score) for pr in props) / p_total, 1)
+                p_cov = round(sum(calculate_financial_coverage_percentage(pr.costo_stimato, pr.coperture_dichiarate, pr.dichiarazione_sintesi) for pr in props) / p_total, 1)
             else:
                 p_truth = p_obj.truthfulness_score or 75.0
                 p_cov = p_obj.financial_reliability_score or 65.0
@@ -574,50 +795,23 @@ def _build_deterministic_synthesis(ctx: Dict[str, Any], question: str) -> str:
             m = [p_stats[p] for p in p_list if p in p_stats]
             if not m:
                 return 0.0, 0.0
-            return (
-                round(sum(x["truth"] for x in m) / len(m), 1),
-                round(sum(x["coverage"] for x in m) / len(m), 1)
-            )
+            return round(sum(x["truth"] for x in m) / len(m), 1), round(sum(x["coverage"] for x in m) / len(m), 1)
 
         cdx_t, cdx_c = get_avg(cdx_parties)
         cl_t, cl_c = get_avg(cl_parties)
         cen_t, cen_c = get_avg(centro_parties)
         alt_t, alt_c = get_avg(altre_parties)
 
-        # Strictly data-driven neutral comparison text (no hardcoded direction!)
-        if cdx_c > cl_c:
-            cov_cmp = f"Il **Centrodestra** registra una media di coperture del **{cdx_c}%**, superiore di **+{round(cdx_c - cl_c, 1)} punti** rispetto al **Campo Largo** (**{cl_c}%**)."
-        elif cl_c > cdx_c:
-            cov_cmp = f"Il **Campo Largo** registra una media di coperture del **{cl_c}%**, superiore di **+{round(cl_c - cdx_c, 1)} punti** rispetto al **Centrodestra** (**{cdx_c}%**)."
-        else:
-            cov_cmp = f"**Centrodestra** e **Campo Largo** registrano una media equivalente sulle coperture finanziarie (**{cdx_c}%**)."
-
-        if cdx_t > cl_t:
-            truth_cmp = f"Il **Centrodestra** registra un indice medio di veridicità del **{cdx_t}%**, superiore di **+{round(cdx_t - cl_t, 1)} punti** rispetto al **Campo Largo** (**{cl_t}%**)."
-        elif cl_t > cdx_t:
-            truth_cmp = f"Il **Campo Largo** registra un indice medio di veridicità del **{cl_t}%**, superiore di **+{round(cl_t - cdx_t, 1)} punti** rispetto al **Centrodestra** (**{cdx_t}%**)."
-        else:
-            truth_cmp = f"**Centrodestra** e **Campo Largo** registrano un indice medio di veridicità equivalente (**{cdx_t}%**)."
-
-        res_lines = [
-            "### 📊 Medie Ufficiali per Coalizione: Veridicità & Coperture Economiche\n",
-            "In base all'analisi di tutte le posizioni censite nell'archivio PoliticLens e alle verifiche di bilancio (MEF, UPB e art. 81 Cost.), ecco il confronto diretto tra le aree politiche:\n",
-            "| Area / Coalizione | ⚖️ Media Veridicità AI | 💰 Media Coperture Finanziarie | Forze Politiche Mappate |",
+        return "\n".join([
+            "### 📊 Medie Ufficiali per Coalizione: Veridicità delle Idee & Coperture Economiche\n",
+            "| Area / Coalizione | 🧪 Media Veridicità AI | 💰 Media Coperture Art. 81 | Forze Politiche Mappate |",
             "| :--- | :---: | :---: | :--- |",
             f"| 🔵 **Centrodestra (Maggioranza)** | **{cdx_t}%** | **{cdx_c}%** | FdI, Lega, FI, Noi Moderati |",
             f"| 🔴 **Campo Largo & Centrosinistra** | **{cl_t}%** | **{cl_c}%** | PD, M5S, AVS, +Europa, PSI |",
             f"| 🟡 **Centro & Liberaldemocratici** | **{cen_t}%** | **{cen_c}%** | Azione, Italia Viva, PLD, ORA!, AP |",
             f"| 🟣 **Altre Forze, Sovranisti & Autonomie** | **{alt_t}%** | **{alt_c}%** | FN, ScN, PTD, DSP, PRC, PaP, Radicali, SVP |\n",
-            "#### 🔍 Sintesi Oggettiva del Confronto:",
-            f"- **Coperture Finanziarie (Art. 81 Cost.)**: {cov_cmp} L'area di **Centro & Liberaldemocratici** si attesta al **{cen_c}%**.",
-            f"- **Indice di Veridicità & Fact-Checking**: {truth_cmp} L'area di **Centro & Liberaldemocratici** si attesta al **{cen_t}%**.\n",
-            "#### 📋 Dettaglio per Singolo Partito:",
-            "- **Centrodestra:** " + " • ".join([f"**{p}** (Veridicità {p_stats[p]['truth']}%, Coperture {p_stats[p]['coverage']}%)" for p in cdx_parties if p in p_stats]),
-            "- **Campo Largo:** " + " • ".join([f"**{p}** (Veridicità {p_stats[p]['truth']}%, Coperture {p_stats[p]['coverage']}%)" for p in cl_parties if p in p_stats]),
-            "- **Centro:** " + " • ".join([f"**{p}** (Veridicità {p_stats[p]['truth']}%, Coperture {p_stats[p]['coverage']}%)" for p in centro_parties if p in p_stats]),
-            "\n*Nota metodologica: Gli indici coincidono esattamente con quelli calcolati nella Dashboard PoliticLens (veridicità fattuale a scatti del 5% su dati ISTAT/UPB/Costituzione; coperture finanziarie ex art. 81 Cost.).*"
-        ]
-        return "\n".join(res_lines)
+            "> [!NOTE] **Metodologia Doppia Verifica:** La veridicità misura la fondatezza empirica, scientifica e giuridica delle ipotesi (ISTAT/IPCC/Costituzione); le coperture misurano la sostenibilità finanziaria ex Art. 81 Cost. e parametri MEF/UPB.",
+        ])
 
     # 2b. Global Party Ranking & Critical Verdicts Intelligence
     if ctx.get("is_ranking_query"):
@@ -626,26 +820,26 @@ def _build_deterministic_synthesis(ctx: Dict[str, Any], question: str) -> str:
             inatt = [p for p in all_proposals if (p.fact_check_status or "").lower() == "inattuabile"]
             esag = [p for p in all_proposals if (p.fact_check_status or "").lower() == "esagerato"]
             crit_lines = [
-                "### 🛡️ Audit Fact-Checking: Proposte Inattuabili ed Esagerate\n",
-                f"Su **{len(all_proposals)} posizioni censite** nell'archivio PoliticLens, l'audit istituzionale rileva **{len(inatt)} proposte inattuabili** (vincoli costituzionali o di trattati internazionali) e **{len(esag)} proposte esagerate** (stime di costo o gettito smentite da MEF, UPB, INPS o Banca d'Italia).\n",
+                "### 🛡️ Audit Doppia Verifica: Proposte Inattuabili ed Esagerate\n",
+                f"Su **{len(all_proposals)} dichiarazioni programmatiche censite**, l'audit rileva **{len(inatt)} proposte inattuabili** e **{len(esag)} proposte esagerate**.\n",
             ]
             if inatt:
                 crit_lines.append("#### ❌ Proposte Inattuabili (20%)")
-                crit_lines.append("| Partito | Tema | Proposta | Motivazione Istituzionale |")
-                crit_lines.append("| :--- | :--- | :--- | :--- |")
+                crit_lines.append("| Partito | Tema | Dichiarazione Programmatica | Fattibilità | Motivazione |")
+                crit_lines.append("| :--- | :--- | :--- | :---: | :--- |")
                 for p in inatt[:10]:
-                    s_short = p.dichiarazione_sintesi[:85] + ("..." if len(p.dichiarazione_sintesi) > 85 else "")
-                    m_short = (p.fact_check_motivazione or "")[:100] + ("..." if len(p.fact_check_motivazione or "") > 100 else "")
-                    crit_lines.append(f"| **{p.partito}** | {p.macro_argomento} | {s_short} | {m_short} |")
+                    s_short = p.dichiarazione_sintesi[:75] + ("..." if len(p.dichiarazione_sintesi) > 75 else "")
+                    m_short = (p.fact_check_motivazione or "")[:85] + ("..." if len(p.fact_check_motivazione or "") > 85 else "")
+                    f_sc = f"{int(p.economic_feasibility_score)}%" if p.economic_feasibility_score is not None else "Critica"
+                    crit_lines.append(f"| **{p.partito}** | {p.macro_argomento} | {s_short} | `{f_sc}` | {m_short} |")
                 crit_lines.append("")
             if esag:
                 crit_lines.append("#### ⚠️ Principali Proposte Esagerate (45%–50%)")
-                crit_lines.append("| Partito | Tema | Proposta | Costo Stimato |")
-                crit_lines.append("| :--- | :--- | :--- | :--- |")
+                crit_lines.append("| Partito | Tema | Dichiarazione Programmatica | Costo Stimato | Verdetto Fattibilità |")
+                crit_lines.append("| :--- | :--- | :--- | :--- | :--- |")
                 for p in esag[:10]:
-                    s_short = p.dichiarazione_sintesi[:85] + ("..." if len(p.dichiarazione_sintesi) > 85 else "")
-                    crit_lines.append(f"| **{p.partito}** | {p.macro_argomento} | {s_short} | `{p.costo_stimato}` |")
-            crit_lines.append("\n*Fonte: Audit automatico PoliticLens calibrato su Art. 81 Cost., Corte Costituzionale, MEF, UPB, INPS e Banca d'Italia.*")
+                    s_short = p.dichiarazione_sintesi[:75] + ("..." if len(p.dichiarazione_sintesi) > 75 else "")
+                    crit_lines.append(f"| **{p.partito}** | {p.macro_argomento} | {s_short} | `{p.costo_stimato}` | {p.economic_feasibility_verdict or 'Critica'} |")
             return "\n".join(crit_lines)
 
         sort_by_fin = any(w in q_low for w in ["copertur", "finanziar", "bilancio", "fattibilit"]) and "veridicit" not in q_low
@@ -653,144 +847,89 @@ def _build_deterministic_synthesis(ctx: Dict[str, Any], question: str) -> str:
         for p_name, p_obj in all_parties.items():
             p_props = [pr for pr in all_proposals if pr.party_id == p_obj.id or pr.partito == p_name]
             n = len(p_props)
-            if n > 0:
-                t_sc = round(sum(calculate_proposal_truthfulness_score(pr.fact_check_status, pr.truth_score) for pr in p_props) / n, 1)
-                f_sc = round(sum(calculate_financial_coverage_percentage(pr.costo_stimato, pr.coperture_dichiarate, pr.dichiarazione_sintesi) for pr in p_props) / n, 1)
-            else:
-                t_sc = round(float(p_obj.truthfulness_score or 75.0), 1)
-                f_sc = round(float(p_obj.financial_reliability_score or 65.0), 1)
-            ranked_list.append({
-                "name": p_name,
-                "coalition": p_obj.coalition,
-                "poll": round(float(p_obj.poll_percentage or 0.0), 1),
-                "truth": t_sc,
-                "fin": f_sc,
-                "count": n,
-            })
+            t_sc = round(sum(calculate_proposal_truthfulness_score(pr.fact_check_status, pr.truth_score) for pr in p_props) / n, 1) if n else round(float(p_obj.truthfulness_score or 75.0), 1)
+            f_sc = round(sum(calculate_financial_coverage_percentage(pr.costo_stimato, pr.coperture_dichiarate, pr.dichiarazione_sintesi) for pr in p_props) / n, 1) if n else round(float(p_obj.financial_reliability_score or 65.0), 1)
+            ranked_list.append({"name": p_name, "coalition": p_obj.coalition, "poll": round(float(p_obj.poll_percentage or 0.0), 1), "truth": t_sc, "fin": f_sc, "count": n})
 
         ranked_list.sort(key=lambda x: (x["fin"] if sort_by_fin else x["truth"], x["truth"] if sort_by_fin else x["fin"]), reverse=True)
-        metric_label = "Affidabilità Coperture MEF (Art. 81 Cost.)" if sort_by_fin else "Veridicità Fattuale & Coperture MEF"
+        metric_label = "Affidabilità Coperture MEF (Art. 81 Cost.)" if sort_by_fin else "Veridicità delle Idee & Coperture MEF"
         rk_lines = [
-            f"### 🏆 Classifica Oggettiva dei 22 Partiti — {metric_label}\n",
-            "Graduatoria calcolata in tempo reale sull'intero archivio (**291 proposte**) incrociando veridicità fattuale (ISTAT, INPS, Corte Costituzionale) e congruità delle coperture finanziarie (MEF, UPB):\n",
-            "| Pos. | Partito | Area | ⚖️ Veridicità | 💰 Coperture MEF | 📊 Sondaggi | Atti |",
+            f"### 🏆 Classifica Oggettiva dei {len(ranked_list)} Partiti — {metric_label}\n",
+            f"Graduatoria calcolata in tempo reale su **{len(all_proposals)} dichiarazioni programmatiche** censite:\n",
+            "| Pos. | Partito | Area | 🧪 Veridicità | 💰 Coperture MEF | 📊 Sondaggi | Atti |",
             "| :---: | :--- | :--- | :---: | :---: | :---: | :---: |",
         ]
         for idx, item in enumerate(ranked_list, start=1):
-            rk_lines.append(
-                f"| **{idx}** | **{item['name']}** | {item['coalition'].split('/')[0].strip()} | **{item['truth']}%** | **{item['fin']}%** | {item['poll']}% | {item['count']} |"
-            )
-        top_t = max(ranked_list, key=lambda x: x["truth"])
-        top_f = max(ranked_list, key=lambda x: x["fin"])
-        rk_lines.append("")
-        rk_lines.append(
-            f"> [!NOTE] **Sintesi oggettiva:** Il punteggio medio più alto di **veridicità fattuale** appartiene a **{top_t['name']}** (**{top_t['truth']}%**), "
-            f"mentre il punteggio più elevato di **affidabilità delle coperture finanziarie** è registrato da **{top_f['name']}** (**{top_f['fin']}%**)."
-        )
+            rk_lines.append(f"| **{idx}** | **{item['name']}** | {item['coalition'].split('/')[0].strip()} | **{item['truth']}%** | **{item['fin']}%** | {item['poll']}% | {item['count']} |")
         return "\n".join(rk_lines)
+
+    # 3. Direct What-If / World Impact / Epistemic Assumption Simulation
+    if ctx.get("live_simulation") and (ctx.get("is_what_if_query") or not top_candidates):
+        sim_lines = _render_dual_verification_block(
+            ctx["live_simulation"],
+            f"⚖️ Doppia Verifica AI & Simulazione Impatto: {question.strip().rstrip('?')}",
+        )
+        if top_candidates:
+            sim_lines.append("#### 📋 Posizioni Programmatiche Correlate in Archivio")
+            for p in top_candidates[:4]:
+                sim_lines.append(f"- **{p.partito}** *[{p.macro_argomento}]*: {p.dichiarazione_sintesi} *(Fattibilità: `{p.economic_feasibility_verdict or 'In verifica'}` • Veridicità: `{int(p.truth_score or 75)}%`)*")
+        return "\n".join(sim_lines)
 
     if not top_candidates:
         return (
             "Non sono state rilevate proposte politiche direttamente associate a questa formulazione nell'archivio.\n\n"
-            "👉 **Consiglio di ricerca:** prova a digitare un tema chiave (es. *'Salario Minimo'*, *'Quota 41'*, *'Sanità'*, *'Flat Tax'*, *'Nucleare'*, *'Autonomia Differenziata'*) "
-            "oppure confronta direttamente due partiti (es. *'PD vs FdI'*, *'M5S vs Lega'*)."
+            "👉 **Consiglio:** prova a chiedere un tema (*'Salario Minimo'*, *'Flat Tax'*, *'Nucleare SMR'*, *'Sanità'*), "
+            "un confronto (*'FdI vs PD'*), una simulazione d'impatto (*'Cosa succederebbe con Quota 41?'*) "
+            "oppure gli ultimi sondaggi e proiezioni AI (*'Stime AI sondaggi a 90 giorni'*)."
         )
 
-    is_cost_query = mode == "fact_check" or any(w in q_low for w in ["quanto costa", "costo", "costi", "coperture", "finanziat", "mef", "fattibilità", "debito", "spesa", "veridic"])
-    is_who_supports = any(w in q_low for w in ["chi vuole", "chi è a favore", "chi è contrario", "chi propone", "chi sostiene", "chi si oppone", "favorevoli", "contrari"])
     is_head_to_head = len(matched_parties) >= 2 or mode == "confronto_diretto"
-
-    maggioranza = [p for p in top_candidates if p.partito in {"Fratelli d'Italia", "Lega - Salvini Premier", "Forza Italia", "Noi Moderati"}]
-    opposizione = [p for p in top_candidates if p.partito in {"Partito Democratico", "Movimento 5 Stelle", "Alleanza Verdi e Sinistra", "+Europa", "Partito Socialista Italiano", "Potere al Popolo", "Rifondazione Comunista", "Pace Terra Dignità"}]
-    liberali_altri = [p for p in top_candidates if p not in maggioranza and p not in opposizione]
-
-    topic_str = matched_topics[0] if matched_topics else (top_candidates[0].macro_argomento if top_candidates else "Politica Nazionale")
-
+    topic_str = matched_topics[0] if matched_topics else top_candidates[0].macro_argomento
     mode_badge = {
-        "fact_check": "🛡️ Fact-Check & Bilancio",
+        "fact_check": "🧪 Verifica Veridicità & Fondatezza Teorica",
+        "simulazione_impatto": "💰 Verifica Coperture & Impatto sul Mondo Reale",
         "confronto_diretto": "⚖️ Confronto Testa a Testa",
-        "comparativo": "📊 Sintesi Istituzionale"
+        "comparativo": "📊 Sintesi Programmatica Comparativa",
     }.get(mode, "📊 Sintesi Istituzionale")
 
     lines = [f"### {mode_badge}: {question.strip().rstrip('?')}\n"]
 
-    if is_who_supports:
-        fav_parties = [p.partito for p in top_candidates if p.tipo_azione != "Opposizione" and p.fact_check_status != "Inattuabile"]
-        opp_parties = [p.partito for p in top_candidates if p.tipo_azione == "Opposizione" or p.fact_check_status == "Inattuabile"]
-        fav_str = ", ".join(list(dict.fromkeys(fav_parties))[:4]) or "diverse forze parlamentari"
-        opp_str = ", ".join(list(dict.fromkeys(opp_parties))[:3]) or "le forze contrarie o critiche sulle coperture"
-        lines.append(
-            f"**Risposta diretta:** Riguardo a **{topic_str}**, le forze politiche promotrici di proposte o atti formali sono principalmente **{fav_str}**. "
-            f"Esprimono invece opposizione o criticità attuative **{opp_str}**.\n"
-        )
-    elif is_head_to_head and len(matched_parties) >= 2:
-        lines.append(
-            f"**Confronto diretto ({matched_parties[0]} vs {matched_parties[1]}):** "
-            f"Sul tema **{topic_str}**, di seguito il raffronto simmetrico tra proposte, costi stimati, coperture dichiarate e verifiche di bilancio:\n"
-        )
-    elif is_cost_query:
-        quantified = [p for p in top_candidates if p.costo_stimato and "non quantificat" not in p.costo_stimato.lower()]
-        costs_summary = "; ".join([f"**{p.partito}**: {p.costo_stimato}" for p in quantified[:3]]) if quantified else "costi non quantificati nei testi normativi"
-        lines.append(
-            f"**Quadro di verifica economico-fattuale ({topic_str}):** Le stime censite evidenziano: {costs_summary}. "
-            f"In base all'art. 81 Cost., ogni maggiore onere richiede coperture strutturali asseverate da MEF e UPB.\n"
-        )
-    elif matched_parties and len(matched_parties) == 1:
-        p_name = matched_parties[0]
-        p_obj = all_parties.get(p_name)
-        p_poll = f"{p_obj.poll_percentage}%" if p_obj else "in rilevazione"
-        p_ver = f"{p_obj.truthfulness_score}%" if p_obj else "N/D"
-        p_fin = f"{p_obj.financial_reliability_score}%" if p_obj else "N/D"
-        lines.append(
-            f"**Sintesi per {p_name}:** Il partito (attestato al **{p_poll}** nei sondaggi, indice di veridicità **{p_ver}** e affidabilità coperture **{p_fin}**) "
-            f"presenta sul tema **{topic_str}** le seguenti posizioni ufficiali:\n"
-        )
-    else:
-        lines.append(
-            f"**Quadro generale:** Sul tema **{topic_str}**, il monitoraggio degli atti parlamentari e dei programmi evidenzia posizioni composite tra maggioranza, opposizione e centro:\n"
-        )
-
-    # Historical timeline (now safely defined!)
-    relevant_parties = matched_parties if matched_parties else list(dict.fromkeys(p.partito for p in top_candidates))
-    historical_trajectories = []
-    for party_name in relevant_parties:
-        related_props = [p for p in all_proposals if p.partito == party_name and (not matched_topics or p.macro_argomento in matched_topics)]
-        if not related_props:
-            related_props = [p for p in all_proposals if p.partito == party_name]
-        related_props_sorted = sorted(related_props, key=lambda x: x.timestamp or datetime.datetime.min)
-        if len(related_props_sorted) >= 2:
-            traj_lines = [f"**{party_name}** ({related_props_sorted[0].macro_argomento}):"]
-            for ep in related_props_sorted[-4:]:
-                dt_label = ep.timestamp.strftime("%m/%Y") if ep.timestamp else "Archivio"
-                traj_lines.append(f"  - **{dt_label}** [{ep.tipo_azione}]: {ep.dichiarazione_sintesi} *(Verifica: {ep.fact_check_status}, {int(ep.truth_score or 75)}%)*")
-            historical_trajectories.append("\n".join(traj_lines))
-
-    if wants_evolution and historical_trajectories:
-        lines.append(f"#### ⏱️ Evoluzione Temporale & Traiettoria (2022 – {now.year})\n" + "\n\n".join(historical_trajectories) + "\n")
-
-    def _format_proposal_bullet(p: PoliticalProposal) -> str:
-        dt_str = f" ({p.timestamp.strftime('%Y')})" if p.timestamp else ""
-        t_score = int(calculate_proposal_truthfulness_score(p.fact_check_status, p.truth_score))
-        cov_pct = calculate_financial_coverage_percentage(p.costo_stimato, p.coperture_dichiarate, p.dichiarazione_sintesi)
-        return (
-            f"- **{p.partito}{dt_str}** *[{p.macro_argomento}]*: {p.dichiarazione_sintesi}\n"
-            f"  - *Costo & Coperture ({cov_pct}%):* `{p.costo_stimato}` • Coperture: *{p.coperture_dichiarate}*\n"
-            f"  - *Fact-Check ({t_score}%):* **{p.fact_check_status}** — {p.fact_check_motivazione or p.fattibilita_finanziaria}"
-        )
-
-    # Executive Comparative Markdown Table when 2+ proposals from multiple parties are compared
+    # Executive Comparative Table with BOTH verification scores!
     unique_cand_parties = list(dict.fromkeys(p.partito for p in top_candidates))
     if len(unique_cand_parties) >= 2 and len(top_candidates) >= 2:
-        lines.append("#### 📋 Tabella Comparativa Rapida")
-        lines.append("| Partito | Proposta Chiave | Costo Stimato | Copertura | Verdetto AI |")
-        lines.append("| :--- | :--- | :--- | :---: | :--- |")
+        lines.append("#### 📋 Quadro Comparativo Rapido (Doppia Verifica)")
+        lines.append("| Partito | Dichiarazione Programmatica | Costo Stimato | 💰 Fattibilità | 🧪 Veridicità |")
+        lines.append("| :--- | :--- | :--- | :---: | :---: |")
         for p in top_candidates[:6]:
-            s_short = p.dichiarazione_sintesi[:95] + ("..." if len(p.dichiarazione_sintesi) > 95 else "")
-            c_short = (p.costo_stimato or "Non quantificato")[:42] + ("..." if len(p.costo_stimato or "") > 42 else "")
+            s_short = p.dichiarazione_sintesi[:88] + ("..." if len(p.dichiarazione_sintesi) > 88 else "")
+            c_short = (p.costo_stimato or "N/D")[:38] + ("..." if len(p.costo_stimato or "") > 38 else "")
             t_sc = int(calculate_proposal_truthfulness_score(p.fact_check_status, p.truth_score))
-            cov_p = calculate_financial_coverage_percentage(p.costo_stimato, p.coperture_dichiarate, p.dichiarazione_sintesi)
-            lines.append(f"| **{p.partito}** | {s_short} | `{c_short}` | **{int(round(cov_p))}%** | **{p.fact_check_status}** ({t_sc}%) |")
+            e_sc = p.economic_feasibility_score if p.economic_feasibility_score is not None else calculate_financial_coverage_percentage(p.costo_stimato, p.coperture_dichiarate, p.dichiarazione_sintesi)
+            lines.append(f"| **{p.partito}** | {s_short} | `{c_short}` | **{int(round(e_sc))}%** | **{t_sc}%** ({p.fact_check_status}) |")
         lines.append("")
+
+    def _format_rich_proposal(p: PoliticalProposal) -> str:
+        dt_str = f" ({p.timestamp.strftime('%Y')})" if p.timestamp else ""
+        t_score = int(calculate_proposal_truthfulness_score(p.fact_check_status, p.truth_score))
+        econ = _safe_json(getattr(p, "economic_analysis_json", None))
+        ver = _safe_json(getattr(p, "veracity_analysis_json", None))
+        e_score = int(round(econ["fattibilita_economica_score"])) if econ else int(round(calculate_financial_coverage_percentage(p.costo_stimato, p.coperture_dichiarate, p.dichiarazione_sintesi)))
+        e_verdict = econ["verdetto_fattibilita"] if econ else "Valutazione MEF"
+
+        parts = [f"- **{p.partito}{dt_str}** *[{p.macro_argomento} • {p.tipo_azione}]*: {p.dichiarazione_sintesi}"]
+        parts.append(
+            f"  - *Verifica 1 — Coperture & Impatto Reale (`{e_score}%` — {e_verdict}):* Costo `{p.costo_stimato}` • Fondi: *{p.coperture_dichiarate}*"
+        )
+        if econ and econ.get("impatto_mondo_reale") and mode in ("simulazione_impatto", "confronto_diretto"):
+            wi = econ["impatto_mondo_reale"]
+            parts.append(f"    - *Impatto Conti/Famiglie/Imprese:* {wi.get('conti_pubblici_mercati', '')[:160]} | {wi.get('famiglie_lavoro', '')[:130]}")
+        parts.append(
+            f"  - *Verifica 2 — Veridicità & Ipotesi Reali (`{t_score}%` — {p.fact_check_status}):* {p.fact_check_motivazione or ''}"
+        )
+        if ver and ver.get("ipotesi_sottostanti") and mode == "fact_check":
+            first_h = ver["ipotesi_sottostanti"][0]
+            parts.append(f"    - *Ipotesi chiave verificata:* {first_h['ipotesi']} -> `{first_h['valutazione']}` ({first_h['spiegazione'][:160]})")
+        return "\n".join(parts)
 
     if is_head_to_head and len(matched_parties) >= 2:
         for mp in matched_parties[:2]:
@@ -798,28 +937,34 @@ def _build_deterministic_synthesis(ctx: Dict[str, Any], question: str) -> str:
             if mp_props:
                 lines.append(f"#### 🏛️ Approfondimento {mp}")
                 for p in mp_props:
-                    lines.append(_format_proposal_bullet(p))
+                    lines.append(_format_rich_proposal(p))
                 lines.append("")
     else:
-        if maggioranza:
+        magg = [p for p in top_candidates if p.partito in {"Fratelli d'Italia", "Lega - Salvini Premier", "Forza Italia", "Noi Moderati"}]
+        opp = [p for p in top_candidates if p.partito in {"Partito Democratico", "Movimento 5 Stelle", "Alleanza Verdi e Sinistra", "+Europa", "Partito Socialista Italiano", "Potere al Popolo", "Rifondazione Comunista", "Pace Terra Dignità"}]
+        altri = [p for p in top_candidates if p not in magg and p not in opp]
+
+        if magg:
             lines.append("#### 🔵 Maggioranza di Centrodestra")
-            for p in maggioranza:
-                lines.append(_format_proposal_bullet(p))
+            lines.extend(_format_rich_proposal(p) for p in magg)
             lines.append("")
-
-        if opposizione:
+        if opp:
             lines.append("#### 🔴 Opposizione & Campo Progressista")
-            for p in opposizione:
-                lines.append(_format_proposal_bullet(p))
+            lines.extend(_format_rich_proposal(p) for p in opp)
+            lines.append("")
+        if altri:
+            lines.append("#### 🟡 Centro Riformista, Autonomie & Altre Forze")
+            lines.extend(_format_rich_proposal(p) for p in altri)
             lines.append("")
 
-        if liberali_altri:
-            lines.append("#### 🟡 Area Riformista, Autonomie & Altre Forze")
-            for p in liberali_altri:
-                lines.append(_format_proposal_bullet(p))
-            lines.append("")
+    # Live Web Augmentation snippet if enabled and articles found
+    if ctx.get("web_articles"):
+        lines.append("#### 🌐 Riscontri Web Live Integrati")
+        for art in ctx["web_articles"][:3]:
+            lines.append(f"- **{art.get('source_name', 'Stampa')}**: {art.get('title', '')}")
+        lines.append("")
 
-    # Match relevant live Institutional Benchmarks from DB for the discussed topic
+    # Relevant Institutional Benchmarks
     all_benchmarks = ctx.get("all_benchmarks") or []
     topic_bench_map = {
         "Fisco": ["Fisco & Entrate", "Finanza Pubblica"],
@@ -832,21 +977,9 @@ def _build_deterministic_synthesis(ctx: Dict[str, Any], question: str) -> str:
     }
     target_cats = topic_bench_map.get(topic_str, ["Finanza Pubblica"])
     matched_benches = [b for b in all_benchmarks if b.categoria in target_cats][:3]
-
-    debito_pct = round((settings.DEBITO_PUBBLICO_MLD / settings.PIL_NOMINALE_MLD) * 100, 1)
-    lines.append("#### ⚖️ Vincoli Macroeconomici & Benchmark Istituzionali (ISTAT / MEF / Corte dei Conti)")
-    if matched_benches:
-        bench_bullets = [
-            f"- **{b.indicatore}**: `{b.valore} {b.unita}` *({b.fonte_istituzionale}, {b.anno_riferimento})* — {b.descrizione or ''}"
-            for b in matched_benches
-        ]
-        lines.extend(bench_bullets)
-    else:
-        lines.append(
-            f"Tutte le proposte sono calibrate sui parametri macroeconomici ufficiali dello Stato italiano: "
-            f"**PIL nominale** pari a ~{settings.PIL_NOMINALE_MLD:,.0f} Mld €, **Debito Pubblico** al ~{debito_pct}% del PIL "
-            f"(~{settings.DEBITO_PUBBLICO_MLD:,.0f} Mld €) e capienza ordinaria di manovra di ~{settings.MANOVRA_BILANCIO_MEDIA_MLD:.0f} Mld € annui ex art. 81 Cost."
-        )
+    lines.append("#### ⚖️ Benchmark Macroeconomici Ufficiali (ISTAT / MEF / UPB)")
+    for b in matched_benches:
+        lines.append(f"- **{b.indicatore}**: `{b.valore} {b.unita}` *({b.fonte_istituzionale}, {b.anno_riferimento})*")
 
     return "\n".join(lines)
 
@@ -854,25 +987,54 @@ def _build_deterministic_synthesis(ctx: Dict[str, Any], question: str) -> str:
 def _build_evidence_prompt(ctx: Dict[str, Any], question: str, fallback_text: str) -> str:
     evidence_lines = []
     if ctx.get("is_poll_query"):
-        evidence_lines.append(f"DATI UFFICIALI SONDAGGI E SOMMA COALIZIONI:\n{fallback_text}\n")
+        evidence_lines.append(f"DATI UFFICIALI OSSERVATORIO SONDAGGI 12 ISTITUTI & PROIEZIONI AI:\n{fallback_text}\n")
     elif ctx.get("is_coalition_stats_query") or ctx.get("is_ranking_query"):
         evidence_lines.append(f"STATISTICHE E CLASSIFICHE UFFICIALI POLITICLENS:\n{fallback_text}\n")
+
+    if ctx.get("live_simulation"):
+        sim = ctx["live_simulation"]
+        evidence_lines.append(
+            "SIMULAZIONE DOPPIA VERIFICA AI:\n"
+            + json.dumps(sim, ensure_ascii=False)[:2400]
+            + "\n"
+        )
+
     for p in ctx["top_candidates"]:
         ts_str = p.timestamp.strftime("%m/%Y") if p.timestamp else "N/D"
         t_score = int(calculate_proposal_truthfulness_score(p.fact_check_status, p.truth_score))
-        cov_pct = calculate_financial_coverage_percentage(p.costo_stimato, p.coperture_dichiarate, p.dichiarazione_sintesi)
+        econ = _safe_json(getattr(p, "economic_analysis_json", None))
+        ver = _safe_json(getattr(p, "veracity_analysis_json", None))
+        econ_brief = ""
+        if econ:
+            wi = econ.get("impatto_mondo_reale") or {}
+            econ_brief = (
+                f" | Fattibilità: {econ['fattibilita_economica_score']}/100 ({econ['verdetto_fattibilita']}) "
+                f"| Classif. Fondi: {econ['classificazione_copertura']} "
+                f"| Impatto Mondo: Conti={wi.get('conti_pubblici_mercati', '')[:120]}; Famiglie={wi.get('famiglie_lavoro', '')[:100]}"
+            )
+        ver_brief = ""
+        if ver and ver.get("ipotesi_sottostanti"):
+            ass_txt = "; ".join(f"{a['ipotesi']} [{a['valutazione']}]" for a in ver["ipotesi_sottostanti"][:2])
+            ver_brief = f" | Fondatezza: {ver.get('fondatezza_teorica_label', '')} | Ipotesi: {ass_txt}"
+
         evidence_lines.append(
             f"- [{ts_str}] {p.partito} ({p.macro_argomento}, {p.tipo_azione}): {p.dichiarazione_sintesi} "
-            f"[Costo: {p.costo_stimato} | Coperture ({cov_pct}%): {p.coperture_dichiarate} | "
-            f"Fact-Check ({t_score}%): {p.fact_check_status} - {p.fact_check_motivazione or ''}]"
+            f"[Costo: {p.costo_stimato} | Coperture: {p.coperture_dichiarate}{econ_brief} | "
+            f"Veridicità ({t_score}%): {p.fact_check_status} - {p.fact_check_motivazione or ''}{ver_brief}]"
         )
+
+    if ctx.get("web_articles"):
+        evidence_lines.append("\nRISCONTRI WEB LIVE RECENTI:")
+        for art in ctx["web_articles"][:4]:
+            evidence_lines.append(f"- [{art.get('source_name', 'Web')}] {art.get('title', '')}: {art.get('summary', '')[:220]}")
+
     evidence_text = "\n".join(evidence_lines)
     return (
         f'DOMANDA UTENTE: "{question}"\n'
-        f"DATI VERIFICATI DALL'ARCHIVIO POLITICLENS:\n"
+        f"EVIDENZE VERIFICATE POLITICLENS AI v2:\n"
         f"{evidence_text}\n\n"
-        "Rispondi in modo approfondito, rigorosamente imparziale e ben strutturato in lingua italiana, "
-        "citando esclusivamente i dati reali sopra riportati e i vincoli di bilancio."
+        "Rispondi in modo approfondito, neutrale e ben strutturato in italiano, "
+        "distinguendo sempre coperture/impatto sul mondo reale dalla veridicità teorico-empirica delle idee."
     )
 
 
@@ -880,19 +1042,24 @@ async def answer_rag_query(req: ChatQueryRequest, db: Session) -> ChatQueryRespo
     """Standard non-streaming RAG query endpoint."""
     ctx = await _retrieve_and_prepare_context(req, db)
     fallback_text = _build_deterministic_synthesis(ctx, req.question)
+    followups = _generate_contextual_followups(ctx)
 
     provider_info = await llm_provider.get_active_provider_info()
     answer_text = fallback_text
-    has_evidence = bool(ctx["top_candidates"] or ctx.get("is_poll_query") or ctx.get("is_coalition_stats_query") or ctx.get("is_ranking_query"))
+    used_provider = provider_info.get("provider", "deterministic")
+    has_evidence = bool(
+        ctx["top_candidates"] or ctx.get("is_poll_query") or ctx.get("is_coalition_stats_query")
+        or ctx.get("is_ranking_query") or ctx.get("live_simulation") or ctx.get("web_articles")
+    )
 
-    if provider_info["provider"] != "deterministic" and has_evidence:
+    if used_provider != "deterministic" and has_evidence:
         messages = _trim_history(req.history)
         messages.append({"role": "user", "content": _build_evidence_prompt(ctx, req.question, fallback_text)})
         try:
-            ai_ans, _ = await llm_provider.generate_chat(
+            ai_ans, used_provider = await llm_provider.generate_chat(
                 messages=messages,
                 system_prompt=_build_rag_system_prompt(req.mode),
-                fallback_text=fallback_text
+                fallback_text=fallback_text,
             )
             if ai_ans and len(ai_ans.strip()) > 40:
                 answer_text = ai_ans
@@ -901,44 +1068,63 @@ async def answer_rag_query(req: ChatQueryRequest, db: Session) -> ChatQueryRespo
 
     now_year = datetime.datetime.now(datetime.timezone.utc).year
     disclaimer = (
-        f"PoliticLens opera secondo rigorosa neutralità algoritmica. Le sintesi, la cronistoria e le verifiche di bilancio "
-        f"sono elaborate analizzando atti parlamentari, programmi 2022-{now_year} e parametri ufficiali MEF, ISTAT e Corte dei Conti."
+        f"PoliticLens AI v2 opera secondo rigorosa neutralità algoritmica. Le verifiche distinguono coperture/impatto reale "
+        f"(MEF, UPB, Art. 81 Cost.) dalla veridicità empirico-teorica delle idee (ISTAT, Eurostat, IPCC, Corte Costituzionale, 2022-{now_year})."
     )
 
     return ChatQueryResponse(
         answer=answer_text,
         neutrality_disclaimer=disclaimer,
         mode=req.mode or "comparativo",
-        citations=ctx["citations"]
+        citations=ctx["citations"],
+        followups=followups,
+        provider=used_provider,
     )
 
 
 async def stream_rag_query(req: ChatQueryRequest, db: Session) -> AsyncGenerator[str, None]:
     """
-    Streaming SSE generator that sends real-time inspection steps, citations, and token chunks.
+    Streaming SSE generator with dynamic tool inspection steps, enriched citations,
+    real-time tokens, and contextual follow-up suggestions.
     """
-    yield f"event: step\ndata: {json.dumps({'step': 'retrieval', 'message': '🔍 Consultazione archivio parlamentare e posizioni storiche...'}, ensure_ascii=False)}\n\n"
-    await asyncio.sleep(0.03)
+    t0 = time.perf_counter()
+    yield f"event: step\ndata: {json.dumps({'step': 'retrieval', 'message': '🔍 Ricerca ibrida BM25+ & RRF nell archivio programmatico (2022–2026)...'}, ensure_ascii=False)}\n\n"
+    await asyncio.sleep(0.02)
 
     ctx = await _retrieve_and_prepare_context(req, db)
 
-    yield f"event: step\ndata: {json.dumps({'step': 'fiscal', 'message': '📊 Verifica vincoli di bilancio MEF, ISTAT e art. 81 Cost....'}, ensure_ascii=False)}\n\n"
-    await asyncio.sleep(0.03)
+    if ctx.get("is_poll_query"):
+        yield f"event: step\ndata: {json.dumps({'step': 'polls', 'message': '📊 Calcolo Poll-of-Polls su 12 istituti nazionali, House Effects & stime AI +90g...'}, ensure_ascii=False)}\n\n"
+    elif ctx.get("live_simulation") or ctx.get("mode") in ("simulazione_impatto", "fact_check"):
+        yield f"event: step\ndata: {json.dumps({'step': 'verification', 'message': '⚖️ Esecuzione Doppia Verifica: coperture/impatto mondo reale & fondatezza ipotesi...'}, ensure_ascii=False)}\n\n"
+    else:
+        yield f"event: step\ndata: {json.dumps({'step': 'fiscal', 'message': '📊 Incrocio vincoli MEF/UPB (Art. 81 Cost.) e benchmark ISTAT/Eurostat...'}, ensure_ascii=False)}\n\n"
+    await asyncio.sleep(0.02)
 
-    yield f"event: step\ndata: {json.dumps({'step': 'balancing', 'message': '⚖️ Bilanciamento neutrale maggioranza-opposizione e riforme...'}, ensure_ascii=False)}\n\n"
-    await asyncio.sleep(0.03)
+    if ctx.get("web_articles"):
+        n_web = len(ctx["web_articles"])
+        yield f"event: step\ndata: {json.dumps({'step': 'web', 'message': f'🌐 Integrati {n_web} riscontri web live dalla stampa nazionale...'}, ensure_ascii=False)}\n\n"
+        await asyncio.sleep(0.02)
+
+    yield f"event: step\ndata: {json.dumps({'step': 'balancing', 'message': '🛡️ Bilanciamento neutrale multi-schieramento & sintesi AI...'}, ensure_ascii=False)}\n\n"
 
     citations_data = [c.model_dump() for c in ctx["citations"]]
     yield f"event: citations\ndata: {json.dumps(citations_data, ensure_ascii=False)}\n\n"
 
     fallback_text = _build_deterministic_synthesis(ctx, req.question)
-    has_evidence = bool(ctx["top_candidates"] or ctx.get("is_poll_query") or ctx.get("is_coalition_stats_query") or ctx.get("is_ranking_query"))
+    followups = _generate_contextual_followups(ctx)
+    has_evidence = bool(
+        ctx["top_candidates"] or ctx.get("is_poll_query") or ctx.get("is_coalition_stats_query")
+        or ctx.get("is_ranking_query") or ctx.get("live_simulation") or ctx.get("web_articles")
+    )
 
     if not has_evidence:
         for word in fallback_text.split(" "):
             yield f"event: token\ndata: {json.dumps({'token': word + ' '}, ensure_ascii=False)}\n\n"
-            await asyncio.sleep(0.008)
-        yield f"event: done\ndata: {json.dumps({'status': 'completed'})}\n\n"
+            await asyncio.sleep(0.005)
+        yield f"event: followups\ndata: {json.dumps(followups, ensure_ascii=False)}\n\n"
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        yield f"event: done\ndata: {json.dumps({'status': 'completed', 'latency_ms': elapsed_ms})}\n\n"
         return
 
     messages = _trim_history(req.history)
@@ -947,8 +1133,11 @@ async def stream_rag_query(req: ChatQueryRequest, db: Session) -> AsyncGenerator
     async for token in llm_provider.stream_chat(
         messages=messages,
         system_prompt=_build_rag_system_prompt(req.mode),
-        fallback_text=fallback_text
+        fallback_text=fallback_text,
     ):
         yield f"event: token\ndata: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
 
-    yield f"event: done\ndata: {json.dumps({'status': 'completed'})}\n\n"
+    yield f"event: followups\ndata: {json.dumps(followups, ensure_ascii=False)}\n\n"
+    provider_info = await llm_provider.get_active_provider_info()
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    yield f"event: done\ndata: {json.dumps({'status': 'completed', 'provider': provider_info.get('provider'), 'latency_ms': elapsed_ms})}\n\n"
